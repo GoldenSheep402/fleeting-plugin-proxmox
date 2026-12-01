@@ -232,6 +232,7 @@ func (ig *InstanceGroup) collectInstance(ctx context.Context, member proxmox.Clu
 	})
 	if err == nil {
 		ig.deleteInstanceState(member.VMID)
+		ig.markVMIDCooldown(int(member.VMID))
 		return
 	}
 

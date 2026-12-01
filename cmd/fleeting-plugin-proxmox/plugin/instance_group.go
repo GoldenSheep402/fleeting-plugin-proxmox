@@ -52,6 +52,15 @@ type InstanceGroup struct {
 	activeDeploys       map[uint64]struct{}             `json:"-"`
 	staleCreatingSeen   map[uint64]time.Time            `json:"-"`
 
+	// Protects VMID allocation cursor, in-flight reservations, quarantine and cooldown state.
+	vmidMu           sync.Mutex        `json:"-"`
+	vmidCursor       int               `json:"-"`
+	vmidCursorInit   bool              `json:"-"`
+	reservedVMIDs    map[int]struct{}  `json:"-"`
+	quarantinedVMIDs map[int]time.Time `json:"-"`
+	cooldownVMIDs    map[int]time.Time `json:"-"`
+	nowFunc          func() time.Time  `json:"-"`
+
 	// Trigger for collector to start removed instances collection.
 	instanceCollectionTrigger chan struct{} `json:"-"`
 
@@ -78,6 +87,9 @@ func (ig *InstanceGroup) Init(ctx context.Context, logger hclog.Logger, settings
 	ig.inFlightNodeClones = make(map[string]int)
 	ig.activeDeploys = make(map[uint64]struct{})
 	ig.staleCreatingSeen = make(map[uint64]time.Time)
+	ig.reservedVMIDs = make(map[int]struct{})
+	ig.quarantinedVMIDs = make(map[int]time.Time)
+	ig.cooldownVMIDs = make(map[int]time.Time)
 	ig.instanceCollectionTrigger = make(chan struct{}, triggerChannelCapacity)
 	ig.collectorShutdownTrigger = make(chan struct{}, 1)
 	ig.sessionTicketRefresherShutdownTrigger = make(chan struct{}, 1)

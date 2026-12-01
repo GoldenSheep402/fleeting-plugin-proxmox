@@ -17,7 +17,7 @@ const (
 	proxmoxTaskWaitTimeout   = 5 * time.Minute
 	proxmoxAgentStartTimeout = 2 * time.Minute
 
-	cloneAllocateMaxAttempts = 3
+	cloneAllocateMaxAttempts = 5
 	cloneRetryBaseDelay      = 500 * time.Millisecond
 )
 
@@ -242,15 +242,17 @@ func (ig *InstanceGroup) cloneTemplate(ctx context.Context, template *proxmox.Vi
 	}
 	defer ig.releaseCloneSlot()
 
+	excludedVMIDs := make(map[int]struct{})
 	delay := cloneRetryBaseDelay
 
 	for attempt := 0; attempt < cloneAllocateMaxAttempts; attempt++ {
-		VMID, targetNode, task, err := ig.allocateAndStartCloneTask(ctx, template, cloneOptions, cloneMu)
+		VMID, targetNode, task, err := ig.allocateAndStartCloneTask(ctx, template, cloneOptions, cloneMu, excludedVMIDs)
 		if err != nil {
 			return -1, "", err
 		}
 
 		waitErr := waitForProxmoxTask(ctx, task, ig.taskWaitInterval(), ig.taskWaitTimeout())
+		ig.releaseReservedVMID(VMID)
 		if waitErr == nil {
 			return VMID, targetNode, nil
 		}
@@ -258,20 +260,27 @@ func (ig *InstanceGroup) cloneTemplate(ctx context.Context, template *proxmox.Vi
 		ig.decrementInFlightClones(targetNode)
 		ig.unmarkActiveDeploy(uint64(VMID))
 
-		if isDuplicateVMIDError(waitErr) && attempt < cloneAllocateMaxAttempts-1 {
+		if isDuplicateVMIDError(waitErr) {
+			excludedVMIDs[VMID] = struct{}{}
+			ig.quarantineVMID(VMID, ig.quarantineTTLForError(waitErr), waitErr.Error())
 			ig.deleteInstanceState(uint64(VMID))
-			ig.logWarn("clone task hit duplicate VMID allocated concurrently, retrying", "vmid", VMID, "node", targetNode, "attempt", attempt+1, "err", waitErr)
 
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return VMID, targetNode, fmt.Errorf("failed waiting for clone task: %w", waitErr)
-			case <-timer.C:
+			if attempt < cloneAllocateMaxAttempts-1 {
+				ig.logWarn("clone task hit duplicate VMID or existing storage volume, retrying with new VMID", "vmid", VMID, "node", targetNode, "attempt", attempt+1, "err", waitErr)
+
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return VMID, targetNode, fmt.Errorf("failed waiting for clone task: %w", waitErr)
+				case <-timer.C:
+				}
+
+				delay *= 2
+				continue
 			}
 
-			delay *= 2
-			continue
+			return VMID, targetNode, fmt.Errorf("failed waiting for clone task: %w", waitErr)
 		}
 
 		ig.cleanupFailedCloneTask(VMID, targetNode, waitErr)
@@ -313,6 +322,7 @@ func (ig *InstanceGroup) allocateAndStartCloneTask(
 	template *proxmox.VirtualMachine,
 	cloneOptions *proxmox.VirtualMachineCloneOptions,
 	cloneMu *sync.Mutex,
+	excludedVMIDs map[int]struct{},
 ) (int, string, *proxmox.Task, error) {
 	cloneMu.Lock()
 	defer cloneMu.Unlock()
@@ -326,7 +336,7 @@ func (ig *InstanceGroup) allocateAndStartCloneTask(
 
 	var lastErr error
 	for _, target := range targets {
-		vmid, task, cloneErr := ig.cloneToTargetWithRetry(ctx, template, cloneOptions, target.cloneTarget)
+		vmid, task, cloneErr := ig.cloneToTargetWithRetry(ctx, template, cloneOptions, target.cloneTarget, excludedVMIDs)
 		if cloneErr == nil {
 			ig.logInfo("Deploying new instance", "vmid", vmid, "node", target.effectiveNode)
 			ig.setInstanceState(uint64(vmid), provider.StateCreating)
@@ -377,6 +387,7 @@ func (ig *InstanceGroup) cloneToTargetWithRetry(
 	template *proxmox.VirtualMachine,
 	baseOptions *proxmox.VirtualMachineCloneOptions,
 	cloneTarget string,
+	excludedVMIDs map[int]struct{},
 ) (int, *proxmox.Task, error) {
 	delay := cloneRetryBaseDelay
 
@@ -391,9 +402,26 @@ func (ig *InstanceGroup) cloneToTargetWithRetry(
 		attemptOptions.NewID = 0
 		attemptOptions.Target = cloneTarget
 
+		if ig.currentClient() != nil {
+			allocatedVMID, allocErr := ig.allocateVMID(ctx, excludedVMIDs)
+			if allocErr != nil {
+				return -1, nil, allocErr
+			}
+			attemptOptions.NewID = allocatedVMID
+		}
+
 		vmid, task, err = template.Clone(ctx, &attemptOptions)
 		if err == nil {
 			return vmid, task, nil
+		}
+
+		ig.releaseReservedVMID(attemptOptions.NewID)
+
+		if isDuplicateVMIDError(err) && attemptOptions.NewID >= MinProxmoxVMID {
+			if excludedVMIDs != nil {
+				excludedVMIDs[attemptOptions.NewID] = struct{}{}
+			}
+			ig.quarantineVMID(attemptOptions.NewID, ig.quarantineTTLForError(err), err.Error())
 		}
 
 		if (!isProxmoxLockError(err) && !isDuplicateVMIDError(err)) || attempt == cloneAllocateMaxAttempts-1 {

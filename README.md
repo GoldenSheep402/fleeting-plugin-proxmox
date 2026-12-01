@@ -43,6 +43,14 @@ See [Releases](https://github.com/LukasK32/fleeting-plugin-proxmox/releases) for
 | `proxmox_agent_start_timeout` | int                       | `120`                              | Maximum timeout in seconds for waiting on QEMU guest agent and IP discovery.                                         |
 | `proxmox_http_timeout`        | int                       | `30`                               | Per-request HTTP timeout in seconds for Proxmox API calls.                                                           |
 | `stale_creating_timeout`      | int                       | `600`                              | Seconds before an orphaned creating VM without an active deploy is automatically marked for removal.                 |
+| `vmid_min`                    | int                       | `nil` (PVE `nextid`)               | Optional inclusive lower bound (`>= 100`) of a dedicated VMID range for this runner; must be set with `vmid_max`.    |
+| `vmid_max`                    | int                       | `nil` (PVE `nextid`)               | Optional inclusive upper bound (`<= 999999999`) of a dedicated VMID range for this runner; must be set with `vmid_min`. |
+| `vmid_quarantine_ttl`         | int                       | `1800`                             | Seconds to quarantine a VMID after an orphan storage volume or duplicate VMID clone conflict.                        |
+| `vmid_cooldown_ttl`           | int                       | `120`                              | Seconds to avoid reusing a VMID after this plugin deletes it, giving storage backends time to clean up volumes.      |
+
+### Multi-runner VMID isolation (recommended)
+
+When multiple `gitlab-runner` instances share the same Proxmox cluster, configure non-overlapping `[vmid_min, vmid_max]` ranges per runner (for example `41000-41999`, `42000-42999`, `43000-43999`) together with `instance_name_include_vmid = true` so runners never collide on PVE `/cluster/nextid` or stale storage datasets.
 
 ### Credentials file
 

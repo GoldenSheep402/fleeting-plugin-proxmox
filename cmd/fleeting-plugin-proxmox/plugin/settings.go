@@ -41,6 +41,11 @@ const (
 	DefaultMaxConcurrentClones       = 1
 	DefaultStaleCreatingTimeout      = 600
 	DefaultNetworkInterfaceAutoValue = "auto"
+
+	MinProxmoxVMID           = 100
+	MaxProxmoxVMID           = 999999999
+	DefaultVMIDQuarantineTTL = 1800
+	DefaultVMIDCooldownTTL   = 120
 )
 
 // Settings holds the configuration for the Proxmox fleeting plugin.
@@ -137,6 +142,22 @@ type Settings struct {
 
 	// Time (in seconds) before an orphaned creating VM with no active deploy is auto-reaped.
 	StaleCreatingTimeout *int `json:"stale_creating_timeout,omitempty"`
+
+	// Optional inclusive lower bound of dedicated VMID range for this instance group.
+	VMIDMin *int `json:"vmid_min,omitempty"`
+
+	// Optional inclusive upper bound of dedicated VMID range for this instance group.
+	VMIDMax *int `json:"vmid_max,omitempty"`
+
+	// Time (in seconds) to quarantine a VMID after an orphan-volume or duplicate VMID failure.
+	VMIDQuarantineTTL *int `json:"vmid_quarantine_ttl,omitempty"`
+
+	// Time (in seconds) to avoid reusing a VMID after this plugin destroys it.
+	VMIDCooldownTTL *int `json:"vmid_cooldown_ttl,omitempty"`
+}
+
+func (s *Settings) hasVMIDRange() bool {
+	return s.VMIDMin != nil && s.VMIDMax != nil
 }
 
 // ConfiguredURLs returns deduplicated Proxmox API URLs from URL and URLs in priority order.
@@ -191,6 +212,8 @@ func (s *Settings) FillWithDefaults() {
 	fillIntDefault(&s.ProxmoxHTTPTimeout, DefaultProxmoxHTTPTimeout)
 	fillIntDefault(&s.MaxConcurrentClones, DefaultMaxConcurrentClones)
 	fillIntDefault(&s.StaleCreatingTimeout, DefaultStaleCreatingTimeout)
+	fillIntDefault(&s.VMIDQuarantineTTL, DefaultVMIDQuarantineTTL)
+	fillIntDefault(&s.VMIDCooldownTTL, DefaultVMIDCooldownTTL)
 }
 
 func fillIntDefault(target **int, defaultVal int) {
@@ -243,6 +266,32 @@ func (s *Settings) validateOptionalParameters() error {
 	}
 	if err := validateRatioPtr("node_max_cpu_ratio", s.NodeMaxCPURatio); err != nil {
 		return err
+	}
+	if err := validateVMIDRange(s.VMIDMin, s.VMIDMax); err != nil {
+		return err
+	}
+	if err := validatePositiveIntPtr("vmid_quarantine_ttl", s.VMIDQuarantineTTL); err != nil {
+		return err
+	}
+	if err := validatePositiveIntPtr("vmid_cooldown_ttl", s.VMIDCooldownTTL); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func validateVMIDRange(minID, maxID *int) error {
+	if (minID == nil) != (maxID == nil) {
+		return fmt.Errorf("%w: vmid_min and vmid_max must both be specified", ErrSettingInvalidParameter)
+	}
+	if minID == nil {
+		return nil
+	}
+	if *minID < MinProxmoxVMID || *maxID > MaxProxmoxVMID {
+		return fmt.Errorf("%w: vmid_min/vmid_max must be within [%d, %d]", ErrSettingInvalidParameter, MinProxmoxVMID, MaxProxmoxVMID)
+	}
+	if *minID > *maxID {
+		return fmt.Errorf("%w: vmid_min (%d) must be <= vmid_max (%d)", ErrSettingInvalidParameter, *minID, *maxID)
 	}
 
 	return nil

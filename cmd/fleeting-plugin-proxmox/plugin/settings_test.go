@@ -43,10 +43,16 @@ func TestSettings_fillWithDefaults(t *testing.T) {
 	require.Equal(t, 1, *settings.MaxConcurrentClones)
 	require.NotNil(t, settings.StaleCreatingTimeout)
 	require.Equal(t, 600, *settings.StaleCreatingTimeout)
+	require.NotNil(t, settings.VMIDQuarantineTTL)
+	require.Equal(t, 1800, *settings.VMIDQuarantineTTL)
+	require.NotNil(t, settings.VMIDCooldownTTL)
+	require.Equal(t, 120, *settings.VMIDCooldownTTL)
 
 	customInterval := 3
 	customTaskTimeout := 600
 	customConcurrent := 4
+	customQuarantine := 900
+	customCooldown := 60
 	settings2 := Settings{
 		InstanceNameCreating:    sampleInstanceNameCreating,
 		InstanceNameRunning:     sampleInstanceNameRunning,
@@ -55,6 +61,8 @@ func TestSettings_fillWithDefaults(t *testing.T) {
 		ProxmoxTaskWaitInterval: &customInterval,
 		ProxmoxTaskWaitTimeout:  &customTaskTimeout,
 		MaxConcurrentClones:     &customConcurrent,
+		VMIDQuarantineTTL:       &customQuarantine,
+		VMIDCooldownTTL:         &customCooldown,
 	}
 	settings2.FillWithDefaults()
 
@@ -65,6 +73,8 @@ func TestSettings_fillWithDefaults(t *testing.T) {
 	require.Equal(t, 3, *settings2.ProxmoxTaskWaitInterval)
 	require.Equal(t, 600, *settings2.ProxmoxTaskWaitTimeout)
 	require.Equal(t, 4, *settings2.MaxConcurrentClones)
+	require.Equal(t, 900, *settings2.VMIDQuarantineTTL)
+	require.Equal(t, 60, *settings2.VMIDCooldownTTL)
 }
 
 func TestSettings_ConfiguredURLs(t *testing.T) {
@@ -86,6 +96,10 @@ func TestSettings_checkRequiredFields(t *testing.T) {
 	ratioZero := 0.0
 	ratioOverOne := 1.1
 	ratioValid := 0.85
+	vmid99 := 99
+	vmid41000 := 41000
+	vmid41999 := 41999
+	vmidOverMax := MaxProxmoxVMID + 1
 
 	tests := []struct {
 		name          string
@@ -256,6 +270,96 @@ func TestSettings_checkRequiredFields(t *testing.T) {
 				TemplateID:          &sampleTemplateID,
 				MaxInstances:        &sampleMaxInstances,
 				NodeMaxCPURatio:     &ratioOverOne,
+			},
+			expectedError: ErrSettingInvalidParameter,
+		},
+		{
+			name: "Valid VMID range and TTLs",
+			settings: Settings{
+				URL:                 sampleURL,
+				CredentialsFilePath: sampleCredentialsPath,
+				Pool:                samplePool,
+				TemplateID:          &sampleTemplateID,
+				MaxInstances:        &sampleMaxInstances,
+				VMIDMin:             &vmid41000,
+				VMIDMax:             &vmid41999,
+				VMIDQuarantineTTL:   &vmid41000,
+				VMIDCooldownTTL:     &vmid41000,
+			},
+			expectedError: nil,
+		},
+		{
+			name: "Only vmid_min specified",
+			settings: Settings{
+				URL:                 sampleURL,
+				CredentialsFilePath: sampleCredentialsPath,
+				Pool:                samplePool,
+				TemplateID:          &sampleTemplateID,
+				MaxInstances:        &sampleMaxInstances,
+				VMIDMin:             &vmid41000,
+			},
+			expectedError: ErrSettingInvalidParameter,
+		},
+		{
+			name: "vmid_min below 100",
+			settings: Settings{
+				URL:                 sampleURL,
+				CredentialsFilePath: sampleCredentialsPath,
+				Pool:                samplePool,
+				TemplateID:          &sampleTemplateID,
+				MaxInstances:        &sampleMaxInstances,
+				VMIDMin:             &vmid99,
+				VMIDMax:             &vmid41999,
+			},
+			expectedError: ErrSettingInvalidParameter,
+		},
+		{
+			name: "vmid_max exceeds limit",
+			settings: Settings{
+				URL:                 sampleURL,
+				CredentialsFilePath: sampleCredentialsPath,
+				Pool:                samplePool,
+				TemplateID:          &sampleTemplateID,
+				MaxInstances:        &sampleMaxInstances,
+				VMIDMin:             &vmid41000,
+				VMIDMax:             &vmidOverMax,
+			},
+			expectedError: ErrSettingInvalidParameter,
+		},
+		{
+			name: "vmid_min greater than vmid_max",
+			settings: Settings{
+				URL:                 sampleURL,
+				CredentialsFilePath: sampleCredentialsPath,
+				Pool:                samplePool,
+				TemplateID:          &sampleTemplateID,
+				MaxInstances:        &sampleMaxInstances,
+				VMIDMin:             &vmid41999,
+				VMIDMax:             &vmid41000,
+			},
+			expectedError: ErrSettingInvalidParameter,
+		},
+		{
+			name: "Invalid vmid_quarantine_ttl zero",
+			settings: Settings{
+				URL:                 sampleURL,
+				CredentialsFilePath: sampleCredentialsPath,
+				Pool:                samplePool,
+				TemplateID:          &sampleTemplateID,
+				MaxInstances:        &sampleMaxInstances,
+				VMIDQuarantineTTL:   &zero,
+			},
+			expectedError: ErrSettingInvalidParameter,
+		},
+		{
+			name: "Invalid vmid_cooldown_ttl negative",
+			settings: Settings{
+				URL:                 sampleURL,
+				CredentialsFilePath: sampleCredentialsPath,
+				Pool:                samplePool,
+				TemplateID:          &sampleTemplateID,
+				MaxInstances:        &sampleMaxInstances,
+				VMIDCooldownTTL:     &negative,
 			},
 			expectedError: ErrSettingInvalidParameter,
 		},

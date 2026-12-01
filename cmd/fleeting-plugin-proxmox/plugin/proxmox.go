@@ -267,7 +267,31 @@ func isDuplicateVMIDError(err error) bool {
 
 	msg := strings.ToLower(err.Error())
 
-	return strings.Contains(msg, "already exists")
+	return strings.Contains(msg, "already exists") ||
+		strings.Contains(msg, "unable to create image")
+}
+
+func isOrphanVolumeConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	msg := strings.ToLower(err.Error())
+
+	if strings.Contains(msg, "dataset already exists") ||
+		strings.Contains(msg, "zfs error") ||
+		strings.Contains(msg, "volume already exists") ||
+		strings.Contains(msg, "image already exists") ||
+		strings.Contains(msg, "unable to create image") {
+		return true
+	}
+
+	return strings.Contains(msg, "already exists") &&
+		(strings.Contains(msg, "cloudinit") ||
+			strings.Contains(msg, "disk-") ||
+			strings.Contains(msg, "lv ") ||
+			strings.Contains(msg, "rbd") ||
+			strings.Contains(msg, "storage"))
 }
 
 func retryOnProxmoxLock(ctx context.Context, maxAttempts int, baseDelay time.Duration, operation func() error) error {
@@ -296,6 +320,21 @@ func retryOnProxmoxLock(ctx context.Context, maxAttempts int, baseDelay time.Dur
 	}
 
 	return lastErr
+}
+
+func (ig *InstanceGroup) getProxmoxCluster(ctx context.Context) (*proxmox.Cluster, error) {
+	var cluster *proxmox.Cluster
+
+	err := ig.withFailover(ctx, func(client *proxmox.Client) error {
+		var callErr error
+		cluster, callErr = client.Cluster(ctx)
+		return callErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get proxmox cluster: %w", err)
+	}
+
+	return cluster, nil
 }
 
 func (ig *InstanceGroup) getProxmoxPool(ctx context.Context) (*proxmox.Pool, error) {
