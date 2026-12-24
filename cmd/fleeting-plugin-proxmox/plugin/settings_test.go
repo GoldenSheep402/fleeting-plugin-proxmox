@@ -47,6 +47,7 @@ func TestSettings_fillWithDefaults(t *testing.T) {
 	require.Equal(t, 1800, *settings.VMIDQuarantineTTL)
 	require.NotNil(t, settings.VMIDCooldownTTL)
 	require.Equal(t, 120, *settings.VMIDCooldownTTL)
+	require.Equal(t, "balanced", settings.SchedulingStrategy)
 
 	customInterval := 3
 	customTaskTimeout := 600
@@ -371,4 +372,82 @@ func TestSettings_checkRequiredFields(t *testing.T) {
 			require.ErrorIs(t, err, tt.expectedError)
 		})
 	}
+}
+
+func TestSettings_NodesValidation(t *testing.T) {
+	tplOptane := 49001
+	tplCI := 29012
+	maxOptane := 5
+	maxCI := 12
+	minIdleOptane := 2
+	negative := -1
+	tooHighIdle := 6
+	optMin := 47000
+	optMax := 47999
+	ciMin := 41000
+	ciMax := 41999
+	overlapMin := 47500
+	overlapMax := 48500
+	maxTotal := 17
+
+	valid := Settings{
+		URL:                 sampleURL,
+		CredentialsFilePath: sampleCredentialsPath,
+		Pool:                samplePool,
+		MaxInstances:        &maxTotal,
+		SchedulingStrategy:  SchedulingStrategyPriority,
+		Nodes: []NodeConfig{
+			{
+				Name:         "optane",
+				Priority:     100,
+				TemplateID:   &tplOptane,
+				MaxInstances: &maxOptane,
+				MinIdle:      &minIdleOptane,
+				VMIDMin:      &optMin,
+				VMIDMax:      &optMax,
+			},
+			{
+				Name:         "ci",
+				Priority:     50,
+				TemplateID:   &tplCI,
+				MaxInstances: &maxCI,
+				VMIDMin:      &ciMin,
+				VMIDMax:      &ciMax,
+			},
+		},
+	}
+	require.NoError(t, valid.CheckRequiredFields())
+	require.True(t, valid.isTemplateVMID(49001))
+	require.True(t, valid.isTemplateVMID(29012))
+	require.False(t, valid.isTemplateVMID(47001))
+
+	invalidStrategy := valid
+	invalidStrategy.SchedulingStrategy = "random"
+	require.ErrorIs(t, invalidStrategy.CheckRequiredFields(), ErrSettingInvalidParameter)
+
+	dupName := valid
+	dupName.Nodes = []NodeConfig{
+		{Name: "optane", TemplateID: &tplOptane},
+		{Name: "optane", TemplateID: &tplCI},
+	}
+	require.ErrorIs(t, dupName.CheckRequiredFields(), ErrSettingInvalidParameter)
+
+	missingTpl := valid
+	missingTpl.Nodes = []NodeConfig{{Name: "optane"}}
+	require.ErrorIs(t, missingTpl.CheckRequiredFields(), ErrRequiredSettingMissing)
+
+	negIdle := valid
+	negIdle.Nodes = []NodeConfig{{Name: "optane", TemplateID: &tplOptane, MinIdle: &negative}}
+	require.ErrorIs(t, negIdle.CheckRequiredFields(), ErrSettingInvalidParameter)
+
+	idleExceedsMax := valid
+	idleExceedsMax.Nodes = []NodeConfig{{Name: "optane", TemplateID: &tplOptane, MaxInstances: &maxOptane, MinIdle: &tooHighIdle}}
+	require.ErrorIs(t, idleExceedsMax.CheckRequiredFields(), ErrSettingInvalidParameter)
+
+	overlap := valid
+	overlap.Nodes = []NodeConfig{
+		{Name: "optane", TemplateID: &tplOptane, VMIDMin: &optMin, VMIDMax: &optMax},
+		{Name: "ci", TemplateID: &tplCI, VMIDMin: &overlapMin, VMIDMax: &overlapMax},
+	}
+	require.ErrorIs(t, overlap.CheckRequiredFields(), ErrSettingInvalidParameter)
 }

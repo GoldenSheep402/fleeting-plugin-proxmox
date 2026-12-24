@@ -47,10 +47,49 @@ See [Releases](https://github.com/GoldenSheep402/fleeting-plugin-proxmox/release
 | `vmid_max`                    | int                       | `nil` (PVE `nextid`)               | Optional inclusive upper bound (`<= 999999999`) of a dedicated VMID range for this runner; must be set with `vmid_min`. |
 | `vmid_quarantine_ttl`         | int                       | `1800`                             | Seconds to quarantine a VMID after an orphan storage volume or duplicate VMID clone conflict.                        |
 | `vmid_cooldown_ttl`           | int                       | `120`                              | Seconds to avoid reusing a VMID after this plugin deletes it, giving storage backends time to clean up volumes.      |
+| `scheduling_strategy`         | `balanced` or `priority`  | `balanced`                         | Multi-node placement strategy (`priority` fills higher-priority `nodes` first before overflowing).                   |
+| `nodes`                       | []NodeConfig              | `[]`                               | Optional per-node configs (`name`, `priority`, `template_id`, `max_instances`, `min_idle`, `vm_cores`, `vm_memory`, `vmid_min`, `vmid_max`, `node_max_mem_ratio`, `node_max_cpu_ratio`, `storage`, `clone_bwlimit`). |
 
 ### Multi-runner VMID isolation (recommended)
 
 When multiple `gitlab-runner` instances share the same Proxmox cluster, configure non-overlapping `[vmid_min, vmid_max]` ranges per runner (for example `41000-41999`, `42000-42999`, `43000-43999`) together with `instance_name_include_vmid = true` so runners never collide on PVE `/cluster/nextid` or stale storage datasets.
+
+### Multi-node priority scheduling
+
+To consolidate runners sharing the same GitLab tag into a single runner with strict node priority and automatic overflow/failover, set `scheduling_strategy = "priority"` and define `nodes`:
+
+```toml
+[runners.autoscaler.plugin_config]
+  scheduling_strategy = "priority"
+  pool = "gitlab-runners"
+  instance_name_include_vmid = true
+
+  [[runners.autoscaler.plugin_config.nodes]]
+    name = "optane"
+    priority = 100
+    template_id = 49001
+    max_instances = 5
+    min_idle = 2
+    vm_cores = 12
+    vm_memory = 8192
+    node_max_mem_ratio = 0.88
+    vmid_min = 47000
+    vmid_max = 47999
+
+  [[runners.autoscaler.plugin_config.nodes]]
+    name = "ci"
+    priority = 50
+    template_id = 29012
+    max_instances = 12
+    min_idle = 2
+    vm_cores = 8
+    vm_memory = 16384
+    node_max_mem_ratio = 0.85
+    vmid_min = 41000
+    vmid_max = 41999
+```
+
+When `min_idle` is set on nodes, nodes still below their `min_idle` target are scheduled first (ordered by `priority` descending). Once all `min_idle` targets are met, `priority` mode fills higher-priority nodes up to their `max_instances` and resource limits before spilling over to lower-priority nodes.
 
 ### Reboot & orphan recovery
 

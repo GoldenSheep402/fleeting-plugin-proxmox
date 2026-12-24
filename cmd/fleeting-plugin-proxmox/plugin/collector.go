@@ -281,7 +281,7 @@ func (ig *InstanceGroup) hasConfiguredInstanceNames() bool {
 }
 
 func (ig *InstanceGroup) shouldScanOutOfPool(now time.Time, recoveredNodes map[string]struct{}) bool {
-	if !ig.Settings.hasVMIDRange() || !ig.hasConfiguredInstanceNames() || ig.currentClient() == nil {
+	if !ig.Settings.hasAnyVMIDRange() || !ig.hasConfiguredInstanceNames() || ig.currentClient() == nil {
 		return false
 	}
 
@@ -344,7 +344,7 @@ func (ig *InstanceGroup) isEligibleOutOfPoolOrphan(resource proxmox.ClusterResou
 		return false
 	}
 
-	if ig.Settings.TemplateID != nil && resource.VMID == uint64(*ig.Settings.TemplateID) {
+	if ig.Settings.isTemplateVMID(resource.VMID) {
 		return false
 	}
 
@@ -352,8 +352,9 @@ func (ig *InstanceGroup) isEligibleOutOfPoolOrphan(resource proxmox.ClusterResou
 		return false
 	}
 
+	minID, maxID, hasRange := ig.Settings.effectiveVMIDRange(resource.Node)
 	vmid := int(resource.VMID)
-	if vmid < *ig.Settings.VMIDMin || vmid > *ig.Settings.VMIDMax {
+	if !hasRange || vmid < minID || vmid > maxID {
 		return false
 	}
 
@@ -365,7 +366,7 @@ func (ig *InstanceGroup) isEligibleOutOfPoolOrphan(resource proxmox.ClusterResou
 		return false
 	}
 
-	return isNodeAllowed(resource.Node, ig.Settings.AllowedNodes, ig.Settings.ExcludedNodes)
+	return ig.Settings.isNodeAllowedByConfig(resource.Node)
 }
 
 func (ig *InstanceGroup) collectTimedOutOutOfPoolOrphans(

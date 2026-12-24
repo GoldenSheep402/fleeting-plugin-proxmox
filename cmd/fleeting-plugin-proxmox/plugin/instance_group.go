@@ -57,6 +57,7 @@ type InstanceGroup struct {
 	collectingInstances map[uint64]struct{}             `json:"-"`
 	inFlightNodeClones  map[string]int                  `json:"-"`
 	activeDeploys       map[uint64]struct{}             `json:"-"`
+	activeDeployNodes   map[uint64]string               `json:"-"`
 	staleCreatingSeen   map[uint64]time.Time            `json:"-"`
 	nodeStates          map[string]trackedNodeState     `json:"-"`
 	staleOutOfPoolSeen  map[uint64]time.Time            `json:"-"`
@@ -68,6 +69,7 @@ type InstanceGroup struct {
 	vmidMu           sync.Mutex        `json:"-"`
 	vmidCursor       int               `json:"-"`
 	vmidCursorInit   bool              `json:"-"`
+	vmidCursors      map[string]int    `json:"-"`
 	reservedVMIDs    map[int]struct{}  `json:"-"`
 	quarantinedVMIDs map[int]time.Time `json:"-"`
 	cooldownVMIDs    map[int]time.Time `json:"-"`
@@ -98,11 +100,13 @@ func (ig *InstanceGroup) Init(ctx context.Context, logger hclog.Logger, settings
 	ig.collectingInstances = make(map[uint64]struct{})
 	ig.inFlightNodeClones = make(map[string]int)
 	ig.activeDeploys = make(map[uint64]struct{})
+	ig.activeDeployNodes = make(map[uint64]string)
 	ig.staleCreatingSeen = make(map[uint64]time.Time)
 	ig.nodeStates = make(map[string]trackedNodeState)
 	ig.staleOutOfPoolSeen = make(map[uint64]time.Time)
 	ig.lockFailureCounts = make(map[uint64]int)
 	ig.unlockNotPermitted = make(map[uint64]struct{})
+	ig.vmidCursors = make(map[string]int)
 	ig.reservedVMIDs = make(map[int]struct{})
 	ig.quarantinedVMIDs = make(map[int]time.Time)
 	ig.cooldownVMIDs = make(map[int]time.Time)
@@ -191,9 +195,16 @@ func (ig *InstanceGroup) Increase(ctx context.Context, count int) (int, error) {
 		return 0, nil
 	}
 
-	template, err := ig.getProxmoxVM(ctx, *ig.Settings.TemplateID)
-	if err != nil {
-		return 0, fmt.Errorf("failed to find template with id='%d': %w", *ig.Settings.TemplateID, err)
+	var (
+		template *proxmox.VirtualMachine
+		err      error
+	)
+
+	if !ig.Settings.hasNodeConfigs() {
+		template, err = ig.getProxmoxVM(ctx, *ig.Settings.TemplateID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to find template with id='%d': %w", *ig.Settings.TemplateID, err)
+		}
 	}
 
 	var (
@@ -550,6 +561,10 @@ func (ig *InstanceGroup) deleteInstanceState(vmid uint64) {
 }
 
 func (ig *InstanceGroup) markActiveDeploy(vmid uint64) {
+	ig.markActiveDeployOnNode(vmid, "")
+}
+
+func (ig *InstanceGroup) markActiveDeployOnNode(vmid uint64, nodeName string) {
 	if vmid == 0 {
 		return
 	}
@@ -562,6 +577,13 @@ func (ig *InstanceGroup) markActiveDeploy(vmid uint64) {
 	}
 
 	ig.activeDeploys[vmid] = struct{}{}
+
+	if nodeName != "" {
+		if ig.activeDeployNodes == nil {
+			ig.activeDeployNodes = make(map[uint64]string)
+		}
+		ig.activeDeployNodes[vmid] = nodeName
+	}
 }
 
 func (ig *InstanceGroup) unmarkActiveDeploy(vmid uint64) {
@@ -572,11 +594,13 @@ func (ig *InstanceGroup) unmarkActiveDeploy(vmid uint64) {
 	ig.stateMu.Lock()
 	defer ig.stateMu.Unlock()
 
-	if ig.activeDeploys == nil {
-		return
+	if ig.activeDeploys != nil {
+		delete(ig.activeDeploys, vmid)
 	}
 
-	delete(ig.activeDeploys, vmid)
+	if ig.activeDeployNodes != nil {
+		delete(ig.activeDeployNodes, vmid)
+	}
 }
 
 func (ig *InstanceGroup) isActiveDeploy(vmid uint64) bool {

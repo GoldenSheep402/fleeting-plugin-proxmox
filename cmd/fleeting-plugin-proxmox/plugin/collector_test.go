@@ -610,3 +610,57 @@ func TestCollector_OutOfPoolOrphans(t *testing.T) {
 	require.Len(t, orphans, 1)
 	require.Equal(t, uint64(44100), orphans[0].VMID)
 }
+
+func TestCollector_OutOfPoolOrphans_MultiNode(t *testing.T) {
+	ctx := context.Background()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if req.URL.Path == "/api2/json/cluster/status" {
+			_, _ = writer.Write([]byte(`{"data":[]}`))
+			return
+		}
+		if req.URL.Path == "/api2/json/cluster/resources" {
+			_, _ = writer.Write([]byte(`{"data":[
+				{"type":"qemu","vmid":47010,"node":"optane","name":"gitlab-fleeting-creating","template":0,"status":"stopped"},
+				{"type":"qemu","vmid":41010,"node":"ci","name":"gitlab-fleeting-creating","template":0,"status":"stopped"},
+				{"type":"qemu","vmid":49001,"node":"optane","name":"gitlab-fleeting-creating","template":0,"status":"stopped"},
+				{"type":"qemu","vmid":29012,"node":"ci","name":"gitlab-fleeting-creating","template":0,"status":"stopped"},
+				{"type":"qemu","vmid":47011,"node":"ci","name":"gitlab-fleeting-creating","template":0,"status":"stopped"},
+				{"type":"qemu","vmid":41011,"node":"epyc","name":"gitlab-fleeting-creating","template":0,"status":"stopped"}
+			]}`))
+			return
+		}
+		writer.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	tplOptane, tplCI := 49001, 29012
+	optMin, optMax := 47000, 47999
+	ciMin, ciMax := 41000, 41999
+
+	ig := InstanceGroup{
+		proxmox: proxmox.NewClient(server.URL + "/api2/json"),
+		Settings: Settings{
+			InstanceNameCreating:    "gitlab-fleeting-creating",
+			InstanceNameRunning:     "gitlab-fleeting-running",
+			InstanceNameRemoving:    "gitlab-fleeting-removing",
+			InstanceNameIncludeVMID: true,
+			Nodes: []NodeConfig{
+				{Name: "optane", Priority: 100, TemplateID: &tplOptane, VMIDMin: &optMin, VMIDMax: &optMax},
+				{Name: "ci", Priority: 50, TemplateID: &tplCI, VMIDMin: &ciMin, VMIDMax: &ciMax},
+			},
+		},
+	}
+
+	orphans := ig.collectOutOfPoolOrphans(ctx, nil, map[string]struct{}{"optane": {}, "ci": {}}, time.Now())
+	found := make(map[uint64]string, len(orphans))
+	for _, orphan := range orphans {
+		found[orphan.VMID] = orphan.Node
+	}
+
+	require.Equal(t, map[uint64]string{
+		47010: "optane",
+		41010: "ci",
+	}, found)
+}

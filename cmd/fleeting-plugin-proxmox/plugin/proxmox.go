@@ -53,8 +53,10 @@ func (creds *proxmoxCredentials) isAPIToken() bool {
 }
 
 type nodeCandidate struct {
-	name  string
-	score float64
+	name         string
+	priority     int
+	needsMinIdle bool
+	score        float64
 }
 
 type proxmoxHTTPStatusError struct {
@@ -676,7 +678,11 @@ func templateMemoryBytes(template *proxmox.VirtualMachine, overrideMiB *int) uin
 }
 
 func (ig *InstanceGroup) getStorageAllowedNodes(ctx context.Context) map[string]struct{} {
-	if ig.Settings.Storage == "" {
+	return ig.getStorageAllowedNodesFor(ctx, ig.Settings.Storage)
+}
+
+func (ig *InstanceGroup) getStorageAllowedNodesFor(ctx context.Context, storageName string) map[string]struct{} {
+	if storageName == "" {
 		return nil
 	}
 
@@ -685,9 +691,9 @@ func (ig *InstanceGroup) getStorageAllowedNodes(ctx context.Context) map[string]
 		return nil
 	}
 
-	storage, err := client.ClusterStorage(ctx, ig.Settings.Storage)
+	storage, err := client.ClusterStorage(ctx, storageName)
 	if err != nil {
-		ig.logDebug("skipping storage node affinity check", "storage", ig.Settings.Storage, "err", err)
+		ig.logDebug("skipping storage node affinity check", "storage", storageName, "err", err)
 		return nil
 	}
 
@@ -707,21 +713,205 @@ func (ig *InstanceGroup) getStorageAllowedNodes(ctx context.Context) map[string]
 }
 
 func (ig *InstanceGroup) withinNodeHardLimits(node *proxmox.NodeStatus, vmMaxMem uint64) bool {
-	if ig.Settings.NodeMaxMemRatio != nil {
+	return ig.withinNodeHardLimitsFor(node, vmMaxMem, ig.Settings.NodeMaxMemRatio, ig.Settings.NodeMaxCPURatio)
+}
+
+func (ig *InstanceGroup) withinNodeHardLimitsFor(node *proxmox.NodeStatus, vmMaxMem uint64, maxMemRatio, maxCPURatio *float64) bool {
+	if maxMemRatio != nil {
 		inFlight := ig.getInFlightClones(node.Node)
 		estimatedMem := node.Mem + uint64(inFlight)*vmMaxMem
 		memRatio := float64(estimatedMem) / float64(node.MaxMem)
 
-		if memRatio > *ig.Settings.NodeMaxMemRatio {
+		if memRatio > *maxMemRatio {
 			return false
 		}
 	}
 
-	if ig.Settings.NodeMaxCPURatio != nil && node.CPU > *ig.Settings.NodeMaxCPURatio {
+	if maxCPURatio != nil && node.CPU > *maxCPURatio {
 		return false
 	}
 
 	return true
+}
+
+func (ig *InstanceGroup) countActiveInstancesByNode(pool *proxmox.Pool) map[string]int {
+	perNode := make(map[string]map[uint64]struct{})
+	addVMID := func(nodeName string, vmid uint64) {
+		if nodeName == "" || vmid == 0 {
+			return
+		}
+		if perNode[nodeName] == nil {
+			perNode[nodeName] = make(map[uint64]struct{})
+		}
+		perNode[nodeName][vmid] = struct{}{}
+	}
+
+	if pool != nil {
+		for _, member := range pool.Members {
+			if !ig.isProxmoxResourceAnInstance(member) || ig.isInstanceDeleting(member) {
+				continue
+			}
+			if member.Name != "" && !ig.ownsInstanceName(member.Name, member.VMID) {
+				continue
+			}
+			addVMID(member.Node, member.VMID)
+		}
+	}
+
+	ig.stateMu.RLock()
+	for vmid, nodeName := range ig.activeDeployNodes {
+		addVMID(nodeName, vmid)
+	}
+	ig.stateMu.RUnlock()
+
+	counts := make(map[string]int, len(perNode))
+	for nodeName, vmids := range perNode {
+		counts[nodeName] = len(vmids)
+	}
+
+	return counts
+}
+
+func (ig *InstanceGroup) rankConfiguredTargetNodes(ctx context.Context) ([]nodeCandidate, error) {
+	if ig.currentClient() == nil {
+		return nil, nil
+	}
+
+	nodes, err := ig.getProxmoxNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	pool, poolErr := ig.getProxmoxPool(ctx)
+	if poolErr != nil {
+		ig.logDebug("could not fetch pool for per-node quota counts, using active deploy counts only", "err", poolErr)
+		pool = nil
+	}
+
+	activeCounts := ig.countActiveInstancesByNode(pool)
+	nodesByName := make(map[string]*proxmox.NodeStatus, len(nodes))
+	for _, node := range nodes {
+		if node != nil && node.Node != "" {
+			nodesByName[node.Node] = node
+		}
+	}
+
+	storageCache := make(map[string]map[string]struct{})
+	candidates := make([]nodeCandidate, 0, len(ig.Settings.Nodes))
+
+	for idx := range ig.Settings.Nodes {
+		candidate, eligible := ig.evaluateConfiguredNode(ctx, ig.Settings.Nodes[idx], nodesByName, activeCounts, storageCache)
+		if !eligible {
+			continue
+		}
+		candidates = append(candidates, candidate)
+	}
+
+	if len(candidates) == 0 {
+		return nil, ErrNoEligibleNode
+	}
+
+	sortNodeCandidates(candidates, ig.Settings.effectiveSchedulingStrategy())
+	ig.logDebug(
+		"ranked configured target nodes for clone",
+		"strategy", ig.Settings.effectiveSchedulingStrategy(),
+		"selected_node", candidates[0].name,
+		"priority", candidates[0].priority,
+		"needs_min_idle", candidates[0].needsMinIdle,
+		"score", candidates[0].score,
+		"candidates", len(candidates),
+	)
+
+	return candidates, nil
+}
+
+func (ig *InstanceGroup) evaluateConfiguredNode(
+	ctx context.Context,
+	cfg NodeConfig,
+	nodesByName map[string]*proxmox.NodeStatus,
+	activeCounts map[string]int,
+	storageCache map[string]map[string]struct{},
+) (nodeCandidate, bool) {
+	nodeName := strings.TrimSpace(cfg.Name)
+	node := nodesByName[nodeName]
+	if node == nil || node.Status != "online" || node.MaxMem == 0 {
+		return nodeCandidate{}, false
+	}
+
+	if !ig.Settings.isNodeAllowedByConfig(nodeName) {
+		return nodeCandidate{}, false
+	}
+
+	activeCount := activeCounts[nodeName]
+	if cfg.MaxInstances != nil && activeCount >= *cfg.MaxInstances {
+		return nodeCandidate{}, false
+	}
+
+	if !ig.isStorageAllowedForNode(ctx, nodeName, storageCache) {
+		return nodeCandidate{}, false
+	}
+
+	vmMemBytes := templateMemoryBytes(nil, ig.Settings.effectiveVMMemory(nodeName))
+	maxMemRatio := ig.Settings.effectiveNodeMaxMemRatio(nodeName)
+	maxCPURatio := ig.Settings.effectiveNodeMaxCPURatio(nodeName)
+	if !ig.withinNodeHardLimitsFor(node, vmMemBytes, maxMemRatio, maxCPURatio) {
+		return nodeCandidate{}, false
+	}
+
+	needsMinIdle := cfg.MinIdle != nil && activeCount < *cfg.MinIdle
+
+	return nodeCandidate{
+		name:         nodeName,
+		priority:     cfg.Priority,
+		needsMinIdle: needsMinIdle,
+		score:        ig.calculateNodeScore(node, vmMemBytes),
+	}, true
+}
+
+func (ig *InstanceGroup) isStorageAllowedForNode(
+	ctx context.Context,
+	nodeName string,
+	storageCache map[string]map[string]struct{},
+) bool {
+	storageName := ig.Settings.effectiveStorage(nodeName)
+	if storageName == "" {
+		return true
+	}
+
+	allowed, cached := storageCache[storageName]
+	if !cached {
+		allowed = ig.getStorageAllowedNodesFor(ctx, storageName)
+		storageCache[storageName] = allowed
+	}
+
+	if len(allowed) == 0 {
+		return true
+	}
+
+	_, ok := allowed[nodeName]
+
+	return ok
+}
+
+func sortNodeCandidates(candidates []nodeCandidate, strategy SchedulingStrategy) {
+	sort.Slice(candidates, func(leftIdx, rightIdx int) bool {
+		left := candidates[leftIdx]
+		right := candidates[rightIdx]
+
+		if left.needsMinIdle != right.needsMinIdle {
+			return left.needsMinIdle
+		}
+
+		if strategy == SchedulingStrategyPriority && left.priority != right.priority {
+			return left.priority > right.priority
+		}
+
+		if left.score != right.score {
+			return left.score < right.score
+		}
+
+		return left.name < right.name
+	})
 }
 
 // rankTargetNodes returns online eligible nodes sorted ascending by load score.

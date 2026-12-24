@@ -307,3 +307,65 @@ func TestCloneTemplate_FallbackModeBreaksOutOfPoisonedNextIDLoop(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 129, vmid2)
 }
+
+func TestAllocateVMIDForNode_PerNodeRangesAndCursors(t *testing.T) {
+	ctx := context.Background()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/api2/json/cluster/status":
+			_, _ = writer.Write([]byte(`{"data":[]}`))
+		case "/api2/json/cluster/resources":
+			_, _ = writer.Write([]byte(`{"data":[]}`))
+		case "/api2/json/cluster/nextid":
+			vmidParam := req.URL.Query().Get("vmid")
+			_, _ = fmt.Fprintf(writer, `{"data":"%s"}`, vmidParam)
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	tplOptane, tplCI := 49001, 29012
+	optMin, optMax := 47000, 47002
+	ciMin, ciMax := 41000, 41002
+
+	ig := InstanceGroup{
+		proxmox: proxmox.NewClient(server.URL + "/api2/json"),
+		Settings: Settings{
+			Nodes: []NodeConfig{
+				{Name: "optane", TemplateID: &tplOptane, VMIDMin: &optMin, VMIDMax: &optMax},
+				{Name: "ci", TemplateID: &tplCI, VMIDMin: &ciMin, VMIDMax: &ciMax},
+			},
+		},
+	}
+
+	optID1, err := ig.allocateVMIDForNode(ctx, "optane", nil)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, optID1, optMin)
+	require.LessOrEqual(t, optID1, optMax)
+
+	ciID1, err := ig.allocateVMIDForNode(ctx, "ci", nil)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, ciID1, ciMin)
+	require.LessOrEqual(t, ciID1, ciMax)
+
+	optID2, err := ig.allocateVMIDForNode(ctx, "optane", nil)
+	require.NoError(t, err)
+	require.NotEqual(t, optID1, optID2)
+	require.GreaterOrEqual(t, optID2, optMin)
+	require.LessOrEqual(t, optID2, optMax)
+
+	ciID2, err := ig.allocateVMIDForNode(ctx, "ci", nil)
+	require.NoError(t, err)
+	require.NotEqual(t, ciID1, ciID2)
+	require.GreaterOrEqual(t, ciID2, ciMin)
+	require.LessOrEqual(t, ciID2, ciMax)
+
+	ig.vmidMu.Lock()
+	require.Contains(t, ig.vmidCursors, "optane")
+	require.Contains(t, ig.vmidCursors, "ci")
+	require.False(t, ig.vmidCursorInit)
+	ig.vmidMu.Unlock()
+}

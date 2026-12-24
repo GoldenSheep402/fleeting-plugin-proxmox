@@ -405,6 +405,120 @@ func TestInstanceGroup_WithFailover_RefreshesSessionOnUnauthorized(t *testing.T)
 	require.Equal(t, int32(1), ticketRefreshes.Load())
 }
 
+func TestInstanceGroup_RankConfiguredTargetNodes_PriorityAndMinIdle(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		optaneStatus atomic.Value
+		optaneMem    atomic.Uint64
+		poolJSON     atomic.Value
+	)
+	optaneStatus.Store("online")
+	optaneMem.Store(uint64(12) * 1024 * 1024 * 1024)
+	poolJSON.Store(`{"data":[{"poolid":"ci-pool","members":[]}]}`)
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/api2/json/nodes":
+			st := optaneStatus.Load().(string)
+			mem := optaneMem.Load()
+			_, _ = writer.Write([]byte(`{"data":[
+				{"node":"optane","status":"` + st + `","mem":` + uint64ToStr(mem) + `,"maxmem":68719476736,"cpu":0.30},
+				{"node":"ci","status":"online","mem":171798691840,"maxmem":687194767360,"cpu":0.10},
+				{"node":"epyc","status":"online","mem":68719476736,"maxmem":274877906944,"cpu":0.05}
+			]}`))
+		case "/api2/json/pools/":
+			_, _ = writer.Write([]byte(poolJSON.Load().(string)))
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	tplOptane, tplCI, tplEpyc := 49001, 29012, 39004
+	maxOptane, maxCI, maxEpyc := 5, 12, 5
+	minIdleOptane, minIdleCI, minIdleEpyc := 2, 2, 0
+	memOptane, memCI, memEpyc := 8192, 16384, 8192
+	ratioOptane, ratioCI, ratioEpyc := 0.88, 0.85, 0.92
+
+	ig := InstanceGroup{
+		proxmox: proxmox.NewClient(server.URL + "/api2/json"),
+		Settings: Settings{
+			Pool:               "ci-pool",
+			SchedulingStrategy: SchedulingStrategyPriority,
+			Nodes: []NodeConfig{
+				{Name: "optane", Priority: 100, TemplateID: &tplOptane, MaxInstances: &maxOptane, MinIdle: &minIdleOptane, VMMemory: &memOptane, NodeMaxMemRatio: &ratioOptane},
+				{Name: "ci", Priority: 50, TemplateID: &tplCI, MaxInstances: &maxCI, MinIdle: &minIdleCI, VMMemory: &memCI, NodeMaxMemRatio: &ratioCI},
+				{Name: "epyc", Priority: 10, TemplateID: &tplEpyc, MaxInstances: &maxEpyc, MinIdle: &minIdleEpyc, VMMemory: &memEpyc, NodeMaxMemRatio: &ratioEpyc},
+			},
+		},
+	}
+
+	// optane=0, ci=0 -> both need min_idle; higher priority optane ranks first.
+	cands, err := ig.rankConfiguredTargetNodes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "optane", cands[0].name)
+
+	// optane=2, ci=0 -> ci still needs min_idle while optane is satisfied; ci ranks first.
+	poolJSON.Store(`{"data":[{"poolid":"ci-pool","members":[
+		{"type":"qemu","vmid":47001,"node":"optane","name":"fleeting-running-47001","status":"running"},
+		{"type":"qemu","vmid":47002,"node":"optane","name":"fleeting-running-47002","status":"running"}
+	]}]}`)
+	cands, err = ig.rankConfiguredTargetNodes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "ci", cands[0].name)
+
+	// optane=2, ci=2 -> all min_idle satisfied; priority fills optane up to max=5.
+	poolJSON.Store(`{"data":[{"poolid":"ci-pool","members":[
+		{"type":"qemu","vmid":47001,"node":"optane","name":"fleeting-running-47001","status":"running"},
+		{"type":"qemu","vmid":47002,"node":"optane","name":"fleeting-running-47002","status":"running"},
+		{"type":"qemu","vmid":41001,"node":"ci","name":"fleeting-running-41001","status":"running"},
+		{"type":"qemu","vmid":41002,"node":"ci","name":"fleeting-running-41002","status":"running"}
+	]}]}`)
+	cands, err = ig.rankConfiguredTargetNodes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "optane", cands[0].name)
+
+	// Active deploy dedup: 2 in pool + 3 activeDeployNodes on optane = 5 (hits max_instances) -> spills to ci.
+	ig.markActiveDeployOnNode(47003, "optane")
+	ig.markActiveDeployOnNode(47004, "optane")
+	ig.markActiveDeployOnNode(47005, "optane")
+	ig.markActiveDeployOnNode(47001, "optane") // already in pool, must not double-count
+	cands, err = ig.rankConfiguredTargetNodes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "ci", cands[0].name)
+
+	ig.unmarkActiveDeploy(47003)
+	ig.unmarkActiveDeploy(47004)
+	ig.unmarkActiveDeploy(47005)
+	ig.unmarkActiveDeploy(47001)
+
+	// optane offline -> automatically falls back to ci.
+	optaneStatus.Store("offline")
+	cands, err = ig.rankConfiguredTargetNodes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "ci", cands[0].name)
+
+	// optane online but over node_max_mem_ratio -> excluded, falls back to ci.
+	optaneStatus.Store("online")
+	optaneMem.Store(uint64(60) * 1024 * 1024 * 1024)
+	cands, err = ig.rankConfiguredTargetNodes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "ci", cands[0].name)
+
+	// Balanced strategy with min_idle satisfied picks lower load score (epyc: 0.19 < ci: 0.22 < optane: 0.53).
+	optaneMem.Store(uint64(32) * 1024 * 1024 * 1024)
+	ig.Settings.SchedulingStrategy = SchedulingStrategyBalanced
+	cands, err = ig.rankConfiguredTargetNodes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "epyc", cands[0].name)
+}
+
+func uint64ToStr(val uint64) string {
+	return big.NewInt(0).SetUint64(val).String()
+}
+
 func generateTestCACertPEM(t *testing.T) []byte {
 	t.Helper()
 

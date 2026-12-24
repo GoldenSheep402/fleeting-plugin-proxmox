@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -470,4 +471,101 @@ func TestInstanceGroup_MarkFailedVMForRemoval_SkipsForeignVMAndWaitFastFails(t *
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "disappeared while waiting for qemu agent")
 	require.Less(t, time.Since(start), 3*time.Second)
+}
+
+func TestInstanceGroup_MultiNodePriorityCloneAndFailover(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		failOptaneTemplate atomic.Bool
+		clonedTemplate     atomic.Value
+	)
+	clonedTemplate.Store("")
+
+	staticResponses := map[string]string{
+		"/api2/json/nodes": `{"data":[
+			{"node":"optane","status":"online","mem":12884901888,"maxmem":68719476736,"cpu":0.1},
+			{"node":"ci","status":"online","mem":171798691840,"maxmem":687194767360,"cpu":0.1}
+		]}`,
+		"/api2/json/pools/":                         `{"data":[{"poolid":"ci-pool","members":[]}]}`,
+		"/api2/json/cluster/status":                 `{"data":[]}`,
+		"/api2/json/cluster/resources":              `{"data":[]}`,
+		"/api2/json/nodes/optane/qemu/49001/config": `{"data":{"template":1,"memory":"8192"}}`,
+		"/api2/json/nodes/optane/tasks/UPID:optane:00001234:00005678:65000001:qmclone:49001:root@pam:/status": `{"data":{"status":"stopped","exitstatus":"OK"}}`,
+		"/api2/json/nodes/ci/qemu/29012/status/current":                                                       `{"data":{"vmid":29012,"name":"tpl-ci","status":"stopped","template":1}}`,
+		"/api2/json/nodes/ci/qemu/29012/config":                                                               `{"data":{"template":1,"memory":"16384"}}`,
+		"/api2/json/nodes/ci/tasks/UPID:ci:00001234:00005678:65000002:qmclone:29012:root@pam:/status":         `{"data":{"status":"stopped","exitstatus":"OK"}}`,
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if body, ok := staticResponses[req.URL.Path]; ok {
+			_, _ = writer.Write([]byte(body))
+			return
+		}
+		switch req.URL.Path {
+		case "/api2/json/cluster/nextid":
+			_, _ = fmt.Fprintf(writer, `{"data":"%s"}`, req.URL.Query().Get("vmid"))
+		case "/api2/json/nodes/optane/qemu/49001/status/current":
+			if failOptaneTemplate.Load() {
+				writer.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = writer.Write([]byte(`{"data":{"vmid":49001,"name":"tpl-optane","status":"stopped","template":1}}`))
+		case "/api2/json/nodes/optane/qemu/49001/clone":
+			clonedTemplate.Store("optane:49001")
+			_, _ = writer.Write([]byte(`{"data":"UPID:optane:00001234:00005678:65000001:qmclone:49001:root@pam:"}`))
+		case "/api2/json/nodes/ci/qemu/29012/clone":
+			clonedTemplate.Store("ci:29012")
+			_, _ = writer.Write([]byte(`{"data":"UPID:ci:00001234:00005678:65000002:qmclone:29012:root@pam:"}`))
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	tplOptane, tplCI := 49001, 29012
+	optMin, optMax := 47000, 47999
+	ciMin, ciMax := 41000, 41999
+	optCores, optMem := 12, 8192
+	ciCores, ciMem := 8, 16384
+	taskInterval := 1
+
+	ig := InstanceGroup{
+		proxmox: proxmox.NewClient(server.URL + "/api2/json"),
+		Settings: Settings{
+			Pool:                    "ci-pool",
+			SchedulingStrategy:      SchedulingStrategyPriority,
+			InstanceNameCreating:    "gitlab-fleeting-creating",
+			ProxmoxTaskWaitInterval: &taskInterval,
+			Nodes: []NodeConfig{
+				{Name: "optane", Priority: 100, TemplateID: &tplOptane, VMCores: &optCores, VMMemory: &optMem, VMIDMin: &optMin, VMIDMax: &optMax},
+				{Name: "ci", Priority: 50, TemplateID: &tplCI, VMCores: &ciCores, VMMemory: &ciMem, VMIDMin: &ciMin, VMIDMax: &ciMax},
+			},
+		},
+	}
+
+	var cloneMu sync.Mutex
+
+	// First clone selects higher-priority optane and allocates inside [47000, 47999].
+	vmid, node, err := ig.cloneTemplate(ctx, nil, &cloneMu)
+	require.NoError(t, err)
+	require.Equal(t, "optane", node)
+	require.Equal(t, "optane:49001", clonedTemplate.Load().(string))
+	require.GreaterOrEqual(t, vmid, 47000)
+	require.LessOrEqual(t, vmid, 47999)
+	require.Equal(t, 12, *ig.Settings.effectiveVMCores(node))
+	require.Equal(t, 8192, *ig.Settings.effectiveVMMemory(node))
+
+	// If optane template lookup fails, clone automatically falls over to ci template 29012 in [41000, 41999].
+	failOptaneTemplate.Store(true)
+	vmidCI, nodeCI, err := ig.cloneTemplate(ctx, nil, &cloneMu)
+	require.NoError(t, err)
+	require.Equal(t, "ci", nodeCI)
+	require.Equal(t, "ci:29012", clonedTemplate.Load().(string))
+	require.GreaterOrEqual(t, vmidCI, 41000)
+	require.LessOrEqual(t, vmidCI, 41999)
+	require.Equal(t, 8, *ig.Settings.effectiveVMCores(nodeCI))
+	require.Equal(t, 16384, *ig.Settings.effectiveVMMemory(nodeCI))
+	require.NotEqual(t, vmid, vmidCI)
 }

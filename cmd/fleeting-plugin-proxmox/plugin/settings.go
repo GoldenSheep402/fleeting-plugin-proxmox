@@ -25,6 +25,34 @@ const (
 	NetworkProtocolAny NetworkProtocol = "any"
 )
 
+// Available scheduling strategies for multi-node placement.
+type SchedulingStrategy = string
+
+const (
+	// Selects the least loaded eligible node.
+	SchedulingStrategyBalanced SchedulingStrategy = "balanced"
+
+	// Fills higher-priority eligible nodes first before overflowing to lower tiers.
+	SchedulingStrategyPriority SchedulingStrategy = "priority"
+)
+
+// NodeConfig defines per-node scheduling, template, quota, and VMID range overrides.
+type NodeConfig struct {
+	Name            string   `json:"name"`
+	Priority        int      `json:"priority,omitempty"`
+	TemplateID      *int     `json:"template_id,omitempty"`
+	Storage         string   `json:"storage,omitempty"`
+	CloneBWLimit    *uint64  `json:"clone_bwlimit,omitempty"`
+	MaxInstances    *int     `json:"max_instances,omitempty"`
+	MinIdle         *int     `json:"min_idle,omitempty"`
+	VMCores         *int     `json:"vm_cores,omitempty"`
+	VMMemory        *int     `json:"vm_memory,omitempty"`
+	NodeMaxMemRatio *float64 `json:"node_max_mem_ratio,omitempty"`
+	NodeMaxCPURatio *float64 `json:"node_max_cpu_ratio,omitempty"`
+	VMIDMin         *int     `json:"vmid_min,omitempty"`
+	VMIDMax         *int     `json:"vmid_max,omitempty"`
+}
+
 // Default values for plugin settings.
 const (
 	DefaultInstanceNetworkInterface = "ens18"
@@ -152,12 +180,158 @@ type Settings struct {
 	// Time (in seconds) to quarantine a VMID after an orphan-volume or duplicate VMID failure.
 	VMIDQuarantineTTL *int `json:"vmid_quarantine_ttl,omitempty"`
 
+	// Optional scheduling strategy for multi-node placement ("balanced" or "priority").
+	SchedulingStrategy SchedulingStrategy `json:"scheduling_strategy,omitempty"`
+
+	// Optional per-node overrides supporting tiered priority, local templates, quotas, and VMID ranges.
+	Nodes []NodeConfig `json:"nodes,omitempty"`
+
 	// Time (in seconds) to avoid reusing a VMID after this plugin destroys it.
 	VMIDCooldownTTL *int `json:"vmid_cooldown_ttl,omitempty"`
 }
 
 func (s *Settings) hasVMIDRange() bool {
 	return s.VMIDMin != nil && s.VMIDMax != nil
+}
+
+func (s *Settings) hasNodeConfigs() bool {
+	return len(s.Nodes) > 0
+}
+
+func (s *Settings) nodeConfig(nodeName string) (*NodeConfig, bool) {
+	if nodeName == "" {
+		return nil, false
+	}
+
+	for idx := range s.Nodes {
+		if strings.TrimSpace(s.Nodes[idx].Name) == nodeName {
+			return &s.Nodes[idx], true
+		}
+	}
+
+	return nil, false
+}
+
+func (s *Settings) effectiveSchedulingStrategy() SchedulingStrategy {
+	if s.SchedulingStrategy == SchedulingStrategyPriority {
+		return SchedulingStrategyPriority
+	}
+
+	return SchedulingStrategyBalanced
+}
+
+func (s *Settings) effectiveTemplateID(nodeName string) (int, bool) {
+	if cfg, exists := s.nodeConfig(nodeName); exists && cfg.TemplateID != nil {
+		return *cfg.TemplateID, true
+	}
+
+	if s.TemplateID != nil {
+		return *s.TemplateID, true
+	}
+
+	return 0, false
+}
+
+func (s *Settings) effectiveStorage(nodeName string) string {
+	if cfg, exists := s.nodeConfig(nodeName); exists && cfg.Storage != "" {
+		return cfg.Storage
+	}
+
+	return s.Storage
+}
+
+func (s *Settings) effectiveCloneBWLimit(nodeName string) *uint64 {
+	if cfg, exists := s.nodeConfig(nodeName); exists && cfg.CloneBWLimit != nil {
+		return cfg.CloneBWLimit
+	}
+
+	return s.CloneBWLimit
+}
+
+func (s *Settings) effectiveVMCores(nodeName string) *int {
+	if cfg, exists := s.nodeConfig(nodeName); exists && cfg.VMCores != nil {
+		return cfg.VMCores
+	}
+
+	return s.VMCores
+}
+
+func (s *Settings) effectiveVMMemory(nodeName string) *int {
+	if cfg, exists := s.nodeConfig(nodeName); exists && cfg.VMMemory != nil {
+		return cfg.VMMemory
+	}
+
+	return s.VMMemory
+}
+
+func (s *Settings) effectiveNodeMaxMemRatio(nodeName string) *float64 {
+	if cfg, exists := s.nodeConfig(nodeName); exists && cfg.NodeMaxMemRatio != nil {
+		return cfg.NodeMaxMemRatio
+	}
+
+	return s.NodeMaxMemRatio
+}
+
+func (s *Settings) effectiveNodeMaxCPURatio(nodeName string) *float64 {
+	if cfg, exists := s.nodeConfig(nodeName); exists && cfg.NodeMaxCPURatio != nil {
+		return cfg.NodeMaxCPURatio
+	}
+
+	return s.NodeMaxCPURatio
+}
+
+func (s *Settings) effectiveVMIDRange(nodeName string) (int, int, bool) {
+	if cfg, exists := s.nodeConfig(nodeName); exists && cfg.VMIDMin != nil && cfg.VMIDMax != nil {
+		return *cfg.VMIDMin, *cfg.VMIDMax, true
+	}
+
+	if s.hasVMIDRange() {
+		return *s.VMIDMin, *s.VMIDMax, true
+	}
+
+	return 0, 0, false
+}
+
+func (s *Settings) hasAnyVMIDRange() bool {
+	if s.hasVMIDRange() {
+		return true
+	}
+
+	for _, cfg := range s.Nodes {
+		if cfg.VMIDMin != nil && cfg.VMIDMax != nil {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (s *Settings) isTemplateVMID(vmid uint64) bool {
+	if s.TemplateID != nil && *s.TemplateID > 0 && vmid == uint64(*s.TemplateID) {
+		return true
+	}
+
+	for _, cfg := range s.Nodes {
+		if cfg.TemplateID != nil && *cfg.TemplateID > 0 && vmid == uint64(*cfg.TemplateID) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (s *Settings) isNodeAllowedByConfig(nodeName string) bool {
+	if !isNodeAllowed(nodeName, s.AllowedNodes, s.ExcludedNodes) {
+		return false
+	}
+
+	if !s.hasNodeConfigs() {
+		return true
+	}
+
+	_, exists := s.nodeConfig(nodeName)
+
+	return exists
 }
 
 // ConfiguredURLs returns deduplicated Proxmox API URLs from URL and URLs in priority order.
@@ -206,6 +380,10 @@ func (s *Settings) FillWithDefaults() {
 		s.InstanceNameRemoving = DefaultInstanceNameRemoving
 	}
 
+	if s.SchedulingStrategy == "" {
+		s.SchedulingStrategy = SchedulingStrategyBalanced
+	}
+
 	fillIntDefault(&s.ProxmoxTaskWaitInterval, DefaultProxmoxTaskWaitInterval)
 	fillIntDefault(&s.ProxmoxTaskWaitTimeout, DefaultProxmoxTaskWaitTimeout)
 	fillIntDefault(&s.ProxmoxAgentStartTimeout, DefaultProxmoxAgentStartTimeout)
@@ -236,7 +414,7 @@ func (s *Settings) CheckRequiredFields() error {
 		return fmt.Errorf("%w: pool", ErrRequiredSettingMissing)
 	}
 
-	if s.TemplateID == nil {
+	if s.TemplateID == nil && !s.hasNodeConfigs() {
 		return fmt.Errorf("%w: template_id", ErrRequiredSettingMissing)
 	}
 
@@ -250,6 +428,10 @@ func (s *Settings) CheckRequiredFields() error {
 func (s *Settings) validateOptionalParameters() error {
 	if s.InstanceNetworkProtocol != "" && s.InstanceNetworkProtocol != NetworkProtocolIPv4 && s.InstanceNetworkProtocol != NetworkProtocolIPv6 && s.InstanceNetworkProtocol != NetworkProtocolAny {
 		return fmt.Errorf("%w: instance_network_protocol: must be ipv4, ipv6 or any", ErrSettingInvalidParameter)
+	}
+
+	if err := validateSchedulingStrategy(s.SchedulingStrategy); err != nil {
+		return err
 	}
 
 	if err := validatePositiveIntPtr("max_concurrent_clones", s.MaxConcurrentClones); err != nil {
@@ -277,6 +459,100 @@ func (s *Settings) validateOptionalParameters() error {
 		return err
 	}
 
+	return s.validateNodeConfigs()
+}
+
+type nodeVMIDRange struct {
+	name  string
+	minID int
+	maxID int
+}
+
+func (s *Settings) validateNodeConfigs() error {
+	if len(s.Nodes) == 0 {
+		return nil
+	}
+
+	seenNames := make(map[string]struct{}, len(s.Nodes))
+	ranges := make([]nodeVMIDRange, 0, len(s.Nodes))
+
+	for idx := range s.Nodes {
+		cfg := s.Nodes[idx]
+		name := strings.TrimSpace(cfg.Name)
+		if name == "" {
+			return fmt.Errorf("%w: nodes[%d].name must not be empty", ErrSettingInvalidParameter, idx)
+		}
+
+		if _, dup := seenNames[name]; dup {
+			return fmt.Errorf("%w: duplicate node name '%s' in nodes", ErrSettingInvalidParameter, name)
+		}
+		seenNames[name] = struct{}{}
+
+		if err := s.validateSingleNodeConfig(cfg, name); err != nil {
+			return err
+		}
+
+		if cfg.VMIDMin != nil && cfg.VMIDMax != nil {
+			newRange := nodeVMIDRange{name: name, minID: *cfg.VMIDMin, maxID: *cfg.VMIDMax}
+			if err := checkOverlappingVMIDRange(ranges, newRange); err != nil {
+				return err
+			}
+			ranges = append(ranges, newRange)
+		}
+	}
+
+	return nil
+}
+
+func (s *Settings) validateSingleNodeConfig(cfg NodeConfig, name string) error {
+	if cfg.TemplateID == nil && s.TemplateID == nil {
+		return fmt.Errorf("%w: nodes[%s].template_id is required when top-level template_id is unset", ErrRequiredSettingMissing, name)
+	}
+
+	if err := validatePositiveIntPtr("nodes["+name+"].template_id", cfg.TemplateID); err != nil {
+		return err
+	}
+	if err := validatePositiveIntPtr("nodes["+name+"].max_instances", cfg.MaxInstances); err != nil {
+		return err
+	}
+	if cfg.MinIdle != nil && *cfg.MinIdle < 0 {
+		return fmt.Errorf("%w: nodes[%s].min_idle: must be >= 0", ErrSettingInvalidParameter, name)
+	}
+	if cfg.MinIdle != nil && cfg.MaxInstances != nil && *cfg.MinIdle > *cfg.MaxInstances {
+		return fmt.Errorf("%w: nodes[%s].min_idle (%d) must be <= max_instances (%d)", ErrSettingInvalidParameter, name, *cfg.MinIdle, *cfg.MaxInstances)
+	}
+	if err := validatePositiveIntPtr("nodes["+name+"].vm_cores", cfg.VMCores); err != nil {
+		return err
+	}
+	if err := validatePositiveIntPtr("nodes["+name+"].vm_memory", cfg.VMMemory); err != nil {
+		return err
+	}
+	if err := validateRatioPtr("nodes["+name+"].node_max_mem_ratio", cfg.NodeMaxMemRatio); err != nil {
+		return err
+	}
+	if err := validateRatioPtr("nodes["+name+"].node_max_cpu_ratio", cfg.NodeMaxCPURatio); err != nil {
+		return err
+	}
+
+	return validateVMIDRange(cfg.VMIDMin, cfg.VMIDMax)
+}
+
+func checkOverlappingVMIDRange(existing []nodeVMIDRange, candidate nodeVMIDRange) error {
+	for _, item := range existing {
+		if candidate.minID <= item.maxID && item.minID <= candidate.maxID {
+			return fmt.Errorf(
+				"%w: VMID range [%d, %d] on node '%s' overlaps [%d, %d] on node '%s'",
+				ErrSettingInvalidParameter,
+				candidate.minID,
+				candidate.maxID,
+				candidate.name,
+				item.minID,
+				item.maxID,
+				item.name,
+			)
+		}
+	}
+
 	return nil
 }
 
@@ -300,6 +576,14 @@ func validateVMIDRange(minID, maxID *int) error {
 func validatePositiveIntPtr(field string, val *int) error {
 	if val != nil && *val <= 0 {
 		return fmt.Errorf("%w: %s: must be greater than 0", ErrSettingInvalidParameter, field)
+	}
+
+	return nil
+}
+
+func validateSchedulingStrategy(strategy SchedulingStrategy) error {
+	if strategy != "" && strategy != SchedulingStrategyBalanced && strategy != SchedulingStrategyPriority {
+		return fmt.Errorf("%w: scheduling_strategy: must be balanced or priority", ErrSettingInvalidParameter)
 	}
 
 	return nil

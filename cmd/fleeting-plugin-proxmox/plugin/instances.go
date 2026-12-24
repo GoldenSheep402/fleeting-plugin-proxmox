@@ -49,7 +49,7 @@ func (ig *InstanceGroup) deployInstance(ctx context.Context, template *proxmox.V
 		return VMID, fmt.Errorf("failed to find newly deployed instance vmid='%d': %w", VMID, err)
 	}
 
-	if err := ig.applyPreStartConfig(ctx, vm, VMID); err != nil {
+	if err := ig.applyPreStartConfig(ctx, vm, VMID, targetNode); err != nil {
 		ig.logError("instance pre-start config failed, marking for removal", "vmid", VMID, "err", err)
 		ig.markFailedVMForRemoval(vm, VMID)
 
@@ -90,13 +90,15 @@ func (ig *InstanceGroup) deployInstance(ctx context.Context, template *proxmox.V
 	return VMID, nil
 }
 
-func (ig *InstanceGroup) applyPreStartConfig(ctx context.Context, vm *proxmox.VirtualMachine, vmid int) error {
+func (ig *InstanceGroup) applyPreStartConfig(ctx context.Context, vm *proxmox.VirtualMachine, vmid int, targetNode string) error {
 	creatingName := ""
 	if ig.Settings.InstanceNameIncludeVMID {
 		creatingName = ig.instanceNameForState(ig.Settings.InstanceNameCreating, vmid)
 	}
 
-	hasHardwareSpecs := ig.Settings.VMCores != nil || ig.Settings.VMMemory != nil
+	cores := ig.Settings.effectiveVMCores(targetNode)
+	memory := ig.Settings.effectiveVMMemory(targetNode)
+	hasHardwareSpecs := cores != nil || memory != nil
 	if creatingName == "" && ig.Settings.InstanceTagsCreating == "" && !hasHardwareSpecs {
 		return nil
 	}
@@ -107,8 +109,8 @@ func (ig *InstanceGroup) applyPreStartConfig(ctx context.Context, vm *proxmox.Vi
 		creatingName,
 		ig.Settings.InstanceTagsCreating,
 		false,
-		ig.Settings.VMCores,
-		ig.Settings.VMMemory,
+		cores,
+		memory,
 	)
 	if err != nil {
 		if !hasHardwareSpecs && creatingName == "" {
@@ -232,9 +234,16 @@ func (ig *InstanceGroup) markFailedVMForRemoval(vm *proxmox.VirtualMachine, vmid
 }
 
 func (ig *InstanceGroup) cloneTemplate(ctx context.Context, template *proxmox.VirtualMachine, cloneMu *sync.Mutex) (int, string, error) {
-	cloneOptions, err := ig.getTemplateCloneOptions(template)
-	if err != nil {
-		return -1, "", err
+	var (
+		cloneOptions *proxmox.VirtualMachineCloneOptions
+		err          error
+	)
+
+	if !ig.Settings.hasNodeConfigs() {
+		cloneOptions, err = ig.getTemplateCloneOptions(template)
+		if err != nil {
+			return -1, "", err
+		}
 	}
 
 	if err := ig.acquireCloneSlot(ctx); err != nil {
@@ -246,7 +255,17 @@ func (ig *InstanceGroup) cloneTemplate(ctx context.Context, template *proxmox.Vi
 	delay := cloneRetryBaseDelay
 
 	for attempt := 0; attempt < cloneAllocateMaxAttempts; attempt++ {
-		VMID, targetNode, task, err := ig.allocateAndStartCloneTask(ctx, template, cloneOptions, cloneMu, excludedVMIDs)
+		var (
+			VMID       int
+			targetNode string
+			task       *proxmox.Task
+		)
+
+		if ig.Settings.hasNodeConfigs() {
+			VMID, targetNode, task, err = ig.allocateAndStartConfiguredCloneTask(ctx, cloneMu, excludedVMIDs)
+		} else {
+			VMID, targetNode, task, err = ig.allocateAndStartCloneTask(ctx, template, cloneOptions, cloneMu, excludedVMIDs)
+		}
 		if err != nil {
 			return -1, "", err
 		}
@@ -317,6 +336,74 @@ func (ig *InstanceGroup) cleanupFailedCloneTask(vmid int, targetNode string, wai
 	ig.markFailedVMForRemoval(vm, vmid)
 }
 
+func (ig *InstanceGroup) allocateAndStartConfiguredCloneTask(
+	ctx context.Context,
+	cloneMu *sync.Mutex,
+	excludedVMIDs map[int]struct{},
+) (int, string, *proxmox.Task, error) {
+	cloneMu.Lock()
+	defer cloneMu.Unlock()
+
+	candidates, err := ig.rankConfiguredTargetNodes(ctx)
+	if err != nil {
+		return -1, "", nil, err
+	}
+
+	var lastErr error
+	for _, candidate := range candidates {
+		templateID, ok := ig.Settings.effectiveTemplateID(candidate.name)
+		if !ok {
+			lastErr = fmt.Errorf("%w: template_id for node '%s'", ErrRequiredSettingMissing, candidate.name)
+			continue
+		}
+
+		nodeTemplate, tplErr := ig.getTemplateForNode(ctx, templateID, candidate.name)
+		if tplErr != nil {
+			lastErr = tplErr
+			ig.logWarn("failed to fetch template for candidate node", "target_node", candidate.name, "template_id", templateID, "err", tplErr)
+			continue
+		}
+
+		nodeCloneOpts, optErr := ig.getTemplateCloneOptionsForNode(nodeTemplate, candidate.name)
+		if optErr != nil {
+			lastErr = optErr
+			ig.logWarn("failed to build clone options for candidate node", "target_node", candidate.name, "err", optErr)
+			continue
+		}
+
+		cloneTarget := candidate.name
+		if nodeTemplate.Node == candidate.name {
+			cloneTarget = ""
+		}
+
+		vmid, task, cloneErr := ig.cloneToTargetWithRetryForNode(ctx, nodeTemplate, nodeCloneOpts, cloneTarget, candidate.name, excludedVMIDs)
+		if cloneErr == nil {
+			ig.logInfo("Deploying new instance", "vmid", vmid, "node", candidate.name, "template_id", templateID, "priority", candidate.priority)
+			ig.setInstanceState(uint64(vmid), provider.StateCreating)
+			ig.incrementInFlightClones(candidate.name)
+			ig.markActiveDeployOnNode(uint64(vmid), candidate.name)
+
+			return vmid, candidate.name, task, nil
+		}
+
+		lastErr = cloneErr
+		ig.logWarn("clone attempt failed on candidate node", "target_node", candidate.name, "err", cloneErr)
+	}
+
+	return -1, "", nil, fmt.Errorf("failed to clone the template: %w", lastErr)
+}
+
+func (ig *InstanceGroup) getTemplateForNode(ctx context.Context, templateID int, nodeName string) (*proxmox.VirtualMachine, error) {
+	if nodeName != "" {
+		vm, err := ig.getProxmoxVMOnNode(ctx, templateID, nodeName)
+		if err == nil {
+			return vm, nil
+		}
+	}
+
+	return ig.getProxmoxVM(ctx, templateID)
+}
+
 func (ig *InstanceGroup) allocateAndStartCloneTask(
 	ctx context.Context,
 	template *proxmox.VirtualMachine,
@@ -336,12 +423,12 @@ func (ig *InstanceGroup) allocateAndStartCloneTask(
 
 	var lastErr error
 	for _, target := range targets {
-		vmid, task, cloneErr := ig.cloneToTargetWithRetry(ctx, template, cloneOptions, target.cloneTarget, excludedVMIDs)
+		vmid, task, cloneErr := ig.cloneToTargetWithRetryForNode(ctx, template, cloneOptions, target.cloneTarget, target.effectiveNode, excludedVMIDs)
 		if cloneErr == nil {
 			ig.logInfo("Deploying new instance", "vmid", vmid, "node", target.effectiveNode)
 			ig.setInstanceState(uint64(vmid), provider.StateCreating)
 			ig.incrementInFlightClones(target.effectiveNode)
-			ig.markActiveDeploy(uint64(vmid))
+			ig.markActiveDeployOnNode(uint64(vmid), target.effectiveNode)
 
 			return vmid, target.effectiveNode, task, nil
 		}
@@ -382,11 +469,12 @@ func buildCloneAttemptTargets(template *proxmox.VirtualMachine, candidates []nod
 	return targets
 }
 
-func (ig *InstanceGroup) cloneToTargetWithRetry(
+func (ig *InstanceGroup) cloneToTargetWithRetryForNode(
 	ctx context.Context,
 	template *proxmox.VirtualMachine,
 	baseOptions *proxmox.VirtualMachineCloneOptions,
 	cloneTarget string,
+	nodeName string,
 	excludedVMIDs map[int]struct{},
 ) (int, *proxmox.Task, error) {
 	delay := cloneRetryBaseDelay
@@ -403,7 +491,7 @@ func (ig *InstanceGroup) cloneToTargetWithRetry(
 		attemptOptions.Target = cloneTarget
 
 		if ig.currentClient() != nil {
-			allocatedVMID, allocErr := ig.allocateVMID(ctx, excludedVMIDs)
+			allocatedVMID, allocErr := ig.allocateVMIDForNode(ctx, nodeName, excludedVMIDs)
 			if allocErr != nil {
 				return -1, nil, allocErr
 			}
@@ -443,21 +531,26 @@ func (ig *InstanceGroup) cloneToTargetWithRetry(
 }
 
 func (ig *InstanceGroup) getTemplateCloneOptions(template *proxmox.VirtualMachine) (*proxmox.VirtualMachineCloneOptions, error) {
+	return ig.getTemplateCloneOptionsForNode(template, "")
+}
+
+func (ig *InstanceGroup) getTemplateCloneOptionsForNode(template *proxmox.VirtualMachine, nodeName string) (*proxmox.VirtualMachineCloneOptions, error) {
+	storage := ig.Settings.effectiveStorage(nodeName)
 	cloneOptions := &proxmox.VirtualMachineCloneOptions{
 		Name:    ig.Settings.InstanceNameCreating,
 		Pool:    ig.Settings.Pool,
-		Storage: ig.Settings.Storage,
+		Storage: storage,
 		Full:    true,
-		BWLimit: ig.Settings.CloneBWLimit,
+		BWLimit: ig.Settings.effectiveCloneBWLimit(nodeName),
 	}
 
 	isTemplate := isVMTemplate(template)
 
-	if !isTemplate && ig.Settings.Storage == "" {
+	if !isTemplate && storage == "" {
 		return nil, ErrCloneVMWithoutConfiguredStorage
 	}
 
-	if isTemplate && ig.Settings.Storage == "" {
+	if isTemplate && storage == "" {
 		cloneOptions.Full = false
 	}
 
@@ -571,5 +664,5 @@ func (ig *InstanceGroup) triggerInstanceCollection() {
 }
 
 func (ig *InstanceGroup) isProxmoxResourceAnInstance(member proxmox.ClusterResource) bool {
-	return member.Type == "qemu" && member.VMID != uint64(*ig.Settings.TemplateID)
+	return member.Type == "qemu" && !ig.Settings.isTemplateVMID(member.VMID)
 }

@@ -152,21 +152,33 @@ func (ig *InstanceGroup) tryReserveVMID(vmid int, exclude map[int]struct{}) bool
 }
 
 func (ig *InstanceGroup) allocateVMID(ctx context.Context, exclude map[int]struct{}) (int, error) {
+	return ig.allocateVMIDForNode(ctx, "", exclude)
+}
+
+func (ig *InstanceGroup) allocateVMIDForNode(ctx context.Context, nodeName string, exclude map[int]struct{}) (int, error) {
 	cluster, err := ig.getProxmoxCluster(ctx)
 	if err != nil {
 		return -1, err
 	}
 
+	if cfg, exists := ig.Settings.nodeConfig(nodeName); exists && cfg.VMIDMin != nil && cfg.VMIDMax != nil {
+		return ig.allocateVMIDInRangeForKey(ctx, cluster, nodeName, *cfg.VMIDMin, *cfg.VMIDMax, exclude)
+	}
+
 	if ig.Settings.hasVMIDRange() {
-		return ig.allocateVMIDInRange(ctx, cluster, exclude)
+		return ig.allocateVMIDInRangeForKey(ctx, cluster, "", *ig.Settings.VMIDMin, *ig.Settings.VMIDMax, exclude)
 	}
 
 	return ig.allocateVMIDFallback(ctx, cluster, exclude)
 }
 
-func (ig *InstanceGroup) allocateVMIDInRange(ctx context.Context, cluster *proxmox.Cluster, exclude map[int]struct{}) (int, error) {
-	minID := *ig.Settings.VMIDMin
-	maxID := *ig.Settings.VMIDMax
+func (ig *InstanceGroup) allocateVMIDInRangeForKey(
+	ctx context.Context,
+	cluster *proxmox.Cluster,
+	cursorKey string,
+	minID, maxID int,
+	exclude map[int]struct{},
+) (int, error) {
 	rangeSize := maxID - minID + 1
 
 	clusterUsed := ig.fetchClusterUsedVMIDs(ctx, cluster)
@@ -174,7 +186,7 @@ func (ig *InstanceGroup) allocateVMIDInRange(ctx context.Context, cluster *proxm
 	probes := 0
 
 	for remaining > 0 && probes < maxRangeCheckIDProbes {
-		candidate, found := ig.nextRangeCandidate(minID, maxID, &remaining, clusterUsed, exclude)
+		candidate, found := ig.nextRangeCandidateForKey(cursorKey, minID, maxID, &remaining, clusterUsed, exclude)
 		if !found {
 			break
 		}
@@ -203,7 +215,8 @@ func (ig *InstanceGroup) allocateVMIDInRange(ctx context.Context, cluster *proxm
 	return -1, fmt.Errorf("%w [%d, %d]", ErrNoAvailableVMID, minID, maxID)
 }
 
-func (ig *InstanceGroup) nextRangeCandidate(
+func (ig *InstanceGroup) nextRangeCandidateForKey(
+	cursorKey string,
 	minID, maxID int,
 	remaining *int,
 	clusterUsed map[int]struct{},
@@ -216,14 +229,13 @@ func (ig *InstanceGroup) nextRangeCandidate(
 	defer ig.vmidMu.Unlock()
 
 	ig.ensureVMIDMapsLocked()
-	if !ig.vmidCursorInit || ig.vmidCursor < minID || ig.vmidCursor > maxID {
-		ig.vmidCursor = minID + cryptoRandIntN(rangeSize)
-		ig.vmidCursorInit = true
-	}
+
+	cursor := ig.getOrInitCursorLocked(cursorKey, minID, maxID, rangeSize)
 
 	for *remaining > 0 {
-		candidate := ig.vmidCursor
-		ig.vmidCursor = advanceCursorInRange(candidate, minID, maxID)
+		candidate := cursor
+		cursor = advanceCursorInRange(candidate, minID, maxID)
+		ig.setCursorLocked(cursorKey, cursor)
 		*remaining--
 
 		if _, used := clusterUsed[candidate]; used {
@@ -237,6 +249,42 @@ func (ig *InstanceGroup) nextRangeCandidate(
 	}
 
 	return 0, false
+}
+
+func (ig *InstanceGroup) getOrInitCursorLocked(cursorKey string, minID, maxID, rangeSize int) int {
+	if cursorKey == "" {
+		if !ig.vmidCursorInit || ig.vmidCursor < minID || ig.vmidCursor > maxID {
+			ig.vmidCursor = minID + cryptoRandIntN(rangeSize)
+			ig.vmidCursorInit = true
+		}
+
+		return ig.vmidCursor
+	}
+
+	if ig.vmidCursors == nil {
+		ig.vmidCursors = make(map[string]int)
+	}
+
+	cursor, exists := ig.vmidCursors[cursorKey]
+	if !exists || cursor < minID || cursor > maxID {
+		cursor = minID + cryptoRandIntN(rangeSize)
+		ig.vmidCursors[cursorKey] = cursor
+	}
+
+	return cursor
+}
+
+func (ig *InstanceGroup) setCursorLocked(cursorKey string, cursor int) {
+	if cursorKey == "" {
+		ig.vmidCursor = cursor
+		return
+	}
+
+	if ig.vmidCursors == nil {
+		ig.vmidCursors = make(map[string]int)
+	}
+
+	ig.vmidCursors[cursorKey] = cursor
 }
 
 func (ig *InstanceGroup) allocateVMIDFallback(ctx context.Context, cluster *proxmox.Cluster, exclude map[int]struct{}) (int, error) {
