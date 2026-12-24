@@ -12,6 +12,7 @@ const (
 	sessionTicketRefreshTimeout    = 15 * time.Second
 	sessionTicketRetryInitialDelay = 10 * time.Second
 	sessionTicketRetryMaxDelay     = 5 * time.Minute
+	sessionRefreshMinInterval      = 5 * time.Second
 )
 
 func (ig *InstanceGroup) startSessionTicketRefresher() {
@@ -60,6 +61,27 @@ func nextSessionRetryDelay(current time.Duration) time.Duration {
 	return next
 }
 
+func (ig *InstanceGroup) ensureFreshProxmoxSession(ctx context.Context, client *proxmox.Client) bool {
+	if ig.useAPIToken || client == nil {
+		return false
+	}
+
+	ig.sessionRefreshMu.Lock()
+	defer ig.sessionRefreshMu.Unlock()
+
+	if !ig.lastSessionRefresh.IsZero() && ig.now().Sub(ig.lastSessionRefresh) < sessionRefreshMinInterval {
+		return true
+	}
+
+	if !ig.refreshProxmoxSessionForClient(ctx, client) {
+		return false
+	}
+
+	ig.lastSessionRefresh = ig.now()
+
+	return true
+}
+
 func (ig *InstanceGroup) refreshProxmoxSession(baseCtx context.Context) bool {
 	if ig.useAPIToken {
 		return true
@@ -70,7 +92,29 @@ func (ig *InstanceGroup) refreshProxmoxSession(baseCtx context.Context) bool {
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(baseCtx, sessionTicketRefreshTimeout)
+	ig.sessionRefreshMu.Lock()
+	defer ig.sessionRefreshMu.Unlock()
+
+	if !ig.refreshProxmoxSessionForClient(baseCtx, client) {
+		return false
+	}
+
+	ig.lastSessionRefresh = ig.now()
+
+	return true
+}
+
+func (ig *InstanceGroup) refreshProxmoxSessionForClient(baseCtx context.Context, client *proxmox.Client) bool {
+	if client == nil {
+		return false
+	}
+
+	parentCtx := baseCtx
+	if parentCtx == nil {
+		parentCtx = ig.lifecycleContext()
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, sessionTicketRefreshTimeout)
 	defer cancel()
 
 	if err := client.RefreshTicket(ctx); err == nil {

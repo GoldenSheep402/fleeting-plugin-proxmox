@@ -23,6 +23,11 @@ type trackedInstanceState struct {
 	updatedAt time.Time
 }
 
+type trackedNodeState struct {
+	status string
+	uptime uint64
+}
+
 type InstanceGroup struct {
 	Settings         `json:",inline"`
 	FleetingSettings provider.Settings `json:"-"`
@@ -30,11 +35,13 @@ type InstanceGroup struct {
 	log     hclog.Logger    `json:"-"`
 	proxmox *proxmox.Client `json:"-"`
 
-	clientMu        sync.RWMutex      `json:"-"`
-	proxmoxClients  []*proxmox.Client `json:"-"`
-	proxmoxURLs     []string          `json:"-"`
-	activeClientIdx int               `json:"-"`
-	useAPIToken     bool              `json:"-"`
+	clientMu           sync.RWMutex      `json:"-"`
+	proxmoxClients     []*proxmox.Client `json:"-"`
+	proxmoxURLs        []string          `json:"-"`
+	activeClientIdx    int               `json:"-"`
+	useAPIToken        bool              `json:"-"`
+	sessionRefreshMu   sync.Mutex        `json:"-"`
+	lastSessionRefresh time.Time         `json:"-"`
 
 	baseCtx    context.Context    `json:"-"`
 	baseCancel context.CancelFunc `json:"-"`
@@ -51,6 +58,11 @@ type InstanceGroup struct {
 	inFlightNodeClones  map[string]int                  `json:"-"`
 	activeDeploys       map[uint64]struct{}             `json:"-"`
 	staleCreatingSeen   map[uint64]time.Time            `json:"-"`
+	nodeStates          map[string]trackedNodeState     `json:"-"`
+	staleOutOfPoolSeen  map[uint64]time.Time            `json:"-"`
+	lastOutOfPoolScan   time.Time                       `json:"-"`
+	lockFailureCounts   map[uint64]int                  `json:"-"`
+	unlockNotPermitted  map[uint64]struct{}             `json:"-"`
 
 	// Protects VMID allocation cursor, in-flight reservations, quarantine and cooldown state.
 	vmidMu           sync.Mutex        `json:"-"`
@@ -87,6 +99,10 @@ func (ig *InstanceGroup) Init(ctx context.Context, logger hclog.Logger, settings
 	ig.inFlightNodeClones = make(map[string]int)
 	ig.activeDeploys = make(map[uint64]struct{})
 	ig.staleCreatingSeen = make(map[uint64]time.Time)
+	ig.nodeStates = make(map[string]trackedNodeState)
+	ig.staleOutOfPoolSeen = make(map[uint64]time.Time)
+	ig.lockFailureCounts = make(map[uint64]int)
+	ig.unlockNotPermitted = make(map[uint64]struct{})
 	ig.reservedVMIDs = make(map[int]struct{})
 	ig.quarantinedVMIDs = make(map[int]time.Time)
 	ig.cooldownVMIDs = make(map[int]time.Time)
@@ -519,6 +535,18 @@ func (ig *InstanceGroup) deleteInstanceState(vmid uint64) {
 	if ig.staleCreatingSeen != nil {
 		delete(ig.staleCreatingSeen, vmid)
 	}
+
+	if ig.staleOutOfPoolSeen != nil {
+		delete(ig.staleOutOfPoolSeen, vmid)
+	}
+
+	if ig.lockFailureCounts != nil {
+		delete(ig.lockFailureCounts, vmid)
+	}
+
+	if ig.unlockNotPermitted != nil {
+		delete(ig.unlockNotPermitted, vmid)
+	}
 }
 
 func (ig *InstanceGroup) markActiveDeploy(vmid uint64) {
@@ -585,6 +613,48 @@ func (ig *InstanceGroup) cleanupDeletedInstanceStates(seenVMIDs map[uint64]struc
 			delete(ig.staleCreatingSeen, vmid)
 		}
 	}
+
+	for vmid := range ig.staleOutOfPoolSeen {
+		if ig.canPruneStaleOutOfPoolLocked(vmid, seenVMIDs) {
+			delete(ig.staleOutOfPoolSeen, vmid)
+		}
+	}
+
+	for vmid := range ig.lockFailureCounts {
+		if ig.canPruneLockStateLocked(vmid, seenVMIDs) {
+			delete(ig.lockFailureCounts, vmid)
+		}
+	}
+
+	for vmid := range ig.unlockNotPermitted {
+		if ig.canPruneLockStateLocked(vmid, seenVMIDs) {
+			delete(ig.unlockNotPermitted, vmid)
+		}
+	}
+}
+
+func (ig *InstanceGroup) canPruneStaleOutOfPoolLocked(vmid uint64, seenVMIDs map[uint64]struct{}) bool {
+	if _, exists := seenVMIDs[vmid]; exists {
+		return false
+	}
+
+	if _, active := ig.activeDeploys[vmid]; active {
+		return false
+	}
+
+	_, collecting := ig.collectingInstances[vmid]
+
+	return !collecting
+}
+
+func (ig *InstanceGroup) canPruneLockStateLocked(vmid uint64, seenVMIDs map[uint64]struct{}) bool {
+	if _, exists := seenVMIDs[vmid]; exists {
+		return false
+	}
+
+	_, collecting := ig.collectingInstances[vmid]
+
+	return !collecting
 }
 
 func (ig *InstanceGroup) incrementInFlightClones(nodeName string) {

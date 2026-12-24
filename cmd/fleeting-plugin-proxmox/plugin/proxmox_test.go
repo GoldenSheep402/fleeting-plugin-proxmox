@@ -359,6 +359,52 @@ func TestRetryOnProxmoxLockAndErrorHelpers(t *testing.T) {
 	require.False(t, isVMNotFoundError(errors.New("500 internal error")))
 }
 
+func TestInstanceGroup_WithFailover_RefreshesSessionOnUnauthorized(t *testing.T) {
+	tempDir := t.TempDir()
+	credsPath := path.Join(tempDir, "creds.json")
+	require.NoError(t, os.WriteFile(credsPath, []byte(`{"realm":"pve","username":"ci","password":"secret"}`), 0o600))
+
+	var (
+		poolAttempts    atomic.Int32
+		ticketRefreshes atomic.Int32
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/api2/json/access/ticket":
+			ticketRefreshes.Add(1)
+			_, _ = writer.Write([]byte(`{"data":{"ticket":"PVE:ci@pve:fresh","CSRFPreventionToken":"csrf-fresh","username":"ci@pve"}}`))
+		case "/api2/json/pools/":
+			attempt := poolAttempts.Add(1)
+			if attempt == 1 {
+				writer.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = writer.Write([]byte(`{"data":[{"poolid":"ci-pool","members":[]}]}`))
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	ig := InstanceGroup{
+		Settings: Settings{
+			URL:                 server.URL,
+			CredentialsFilePath: credsPath,
+			Pool:                "ci-pool",
+		},
+	}
+	require.NoError(t, ig.initProxmoxClients())
+	require.False(t, ig.useAPIToken)
+
+	pool, err := ig.getProxmoxPool(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "ci-pool", pool.PoolID)
+	require.Equal(t, int32(2), poolAttempts.Load())
+	require.Equal(t, int32(1), ticketRefreshes.Load())
+}
+
 func generateTestCACertPEM(t *testing.T) []byte {
 	t.Helper()
 

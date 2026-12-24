@@ -137,7 +137,18 @@ func (ig *InstanceGroup) currentClient() *proxmox.Client {
 func (ig *InstanceGroup) withFailover(ctx context.Context, op func(*proxmox.Client) error) error {
 	client := ig.currentClient()
 	err := op(client)
-	if err == nil || !isFailoverEligibleError(err) {
+	if err == nil {
+		return nil
+	}
+
+	if proxmox.IsNotAuthorized(err) && !ig.useAPIToken && ig.ensureFreshProxmoxSession(ctx, client) {
+		err = op(client)
+		if err == nil {
+			return nil
+		}
+	}
+
+	if !isFailoverEligibleError(err) {
 		return err
 	}
 
@@ -145,7 +156,13 @@ func (ig *InstanceGroup) withFailover(ctx context.Context, op func(*proxmox.Clie
 		return err
 	}
 
-	return op(ig.currentClient())
+	nextClient := ig.currentClient()
+	err = op(nextClient)
+	if err != nil && proxmox.IsNotAuthorized(err) && !ig.useAPIToken && ig.ensureFreshProxmoxSession(ctx, nextClient) {
+		return op(nextClient)
+	}
+
+	return err
 }
 
 func (ig *InstanceGroup) tryFailoverProxmoxClient(ctx context.Context, failedClient *proxmox.Client, cause error) bool {
@@ -258,6 +275,23 @@ func isProxmoxLockError(err error) bool {
 		strings.Contains(msg, "lock timeout") ||
 		strings.Contains(msg, "vm is locked") ||
 		strings.Contains(msg, "got timeout")
+}
+
+func isUnlockNotPermittedError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if proxmox.IsNotAuthorized(err) {
+		return true
+	}
+
+	msg := strings.ToLower(err.Error())
+
+	return strings.Contains(msg, "only root") ||
+		strings.Contains(msg, "permission denied") ||
+		strings.Contains(msg, "not authorized") ||
+		strings.Contains(msg, "403")
 }
 
 func isDuplicateVMIDError(err error) bool {
@@ -402,6 +436,83 @@ func (ig *InstanceGroup) getProxmoxNodes(ctx context.Context) (proxmox.NodeStatu
 	}
 
 	return nodes, nil
+}
+
+func (ig *InstanceGroup) getClusterVMResources(ctx context.Context) (proxmox.ClusterResources, error) {
+	var resources proxmox.ClusterResources
+
+	err := ig.withFailover(ctx, func(client *proxmox.Client) error {
+		cluster, clusterErr := client.Cluster(ctx)
+		if clusterErr != nil {
+			return clusterErr
+		}
+
+		var callErr error
+		resources, callErr = cluster.Resources(ctx, "vm")
+		return callErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list cluster VM resources: %w", err)
+	}
+
+	return resources, nil
+}
+
+func (ig *InstanceGroup) hasActiveProxmoxTaskForVM(ctx context.Context, nodeName string, vmid int) (bool, error) {
+	var tasks []*proxmox.Task
+
+	err := ig.withFailover(ctx, func(client *proxmox.Client) error {
+		node := (&proxmox.Node{}).New(client, nodeName)
+
+		var callErr error
+		tasks, callErr = node.Tasks(ctx, &proxmox.NodeTasksOptions{
+			Source: "active",
+			VMID:   vmid,
+		})
+		return callErr
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to list active tasks for vm='%d' on node='%s': %w", vmid, nodeName, err)
+	}
+
+	for _, task := range tasks {
+		if task == nil {
+			continue
+		}
+
+		if task.Status == "" || task.Status == proxmox.TaskRunning || task.IsRunning {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+func (ig *InstanceGroup) unlockStaleVM(ctx context.Context, vm *proxmox.VirtualMachine) error {
+	var (
+		upid       proxmox.UPID
+		taskClient *proxmox.Client
+	)
+
+	payload := map[string]any{
+		"delete":   "lock",
+		"skiplock": 1,
+	}
+	endpoint := fmt.Sprintf("/nodes/%s/qemu/%d/config", vm.Node, vm.VMID)
+
+	err := ig.withFailover(ctx, func(client *proxmox.Client) error {
+		taskClient = client
+		return client.Post(ctx, endpoint, payload, &upid)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to unlock vm='%d' on node='%s': %w", vm.VMID, vm.Node, err)
+	}
+
+	if upid != "" {
+		return waitForProxmoxTask(ctx, proxmox.NewTask(upid, taskClient), ig.taskWaitInterval(), ig.taskWaitTimeout())
+	}
+
+	return nil
 }
 
 func (ig *InstanceGroup) taskWaitInterval() time.Duration {

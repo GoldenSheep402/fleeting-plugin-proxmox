@@ -52,6 +52,16 @@ See [Releases](https://github.com/GoldenSheep402/fleeting-plugin-proxmox/release
 
 When multiple `gitlab-runner` instances share the same Proxmox cluster, configure non-overlapping `[vmid_min, vmid_max]` ranges per runner (for example `41000-41999`, `42000-42999`, `43000-43999`) together with `instance_name_include_vmid = true` so runners never collide on PVE `/cluster/nextid` or stale storage datasets.
 
+### Reboot & orphan recovery
+
+The background collector automatically monitors node `status` and `uptime` to recover from unexpected Proxmox node reboots:
+
+- **Reboot detection:** When a node transitions from offline to online or its `uptime` decreases, owned non-active `creating` and `stopped` instances on that node are immediately marked for removal without waiting for `stale_creating_timeout`.
+- **Faster stopped-orphan reaping:** Stopped `creating` orphans without an active deploy are reaped after a 60s grace period even when `stale_creating_timeout` is higher.
+- **Out-of-pool orphan scan:** When `vmid_min`/`vmid_max` are configured, the collector periodically (and immediately after a node reboot) removes out-of-pool non-template VMs in that range whose names strictly match this runner's instance prefixes.
+- **Stale-lock auto-unlock:** If stopping or deleting an owned instance repeatedly fails with a lock error and no active Proxmox task exists for that VMID, the plugin attempts to remove the stale lock via `skiplock` (requires `root@pam` credentials; otherwise logs a warning to run `qm unlock`).
+- **401 session re-auth:** For username/password auth, HTTP 401 triggers an immediate deduplicated ticket refresh and single retry. For production, API token auth with multi-URL `urls` failover is recommended.
+
 ### Credentials file
 
 Both **API Token** (recommended) and **Username/Password** authentication are supported.
